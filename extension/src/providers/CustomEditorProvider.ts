@@ -10,8 +10,117 @@ import { PythonBridge } from '../ipc/PythonBridge';
 import { updateTreeData, updateCurrentWebviewPanel, clearCurrentWebviewPanelIfMatching, cacheFileData, updateStatusBar, sendTelemetry, addRecentFile } from '../extension';
 import { getHtml } from '../webview/html';
 import type { WebviewToExtension, ExtensionToWebview } from '../types/messages';
+import type { MatFileData } from '../types';
 
-export class MatFileEditorProvider implements vscode.CustomReadonlyEditorProvider {
+/** A single reversible edit to a MAT document. */
+interface MatEdit {
+    label: string;
+    undo(): void;
+    redo(): void;
+}
+
+/**
+ * CustomDocument for MAT files. Tracks the in-memory variable tree and
+ * edit history so VS Code can manage save/revert/undo/redo.
+ */
+export class MatEditableDocument implements vscode.CustomDocument {
+    private readonly _onDidChange = new vscode.EventEmitter<vscode.CustomDocumentEditEvent<MatEditableDocument>>();
+    readonly onDidChange = this._onDidChange.event;
+
+    private _edits: MatEdit[] = [];
+    private _editIndex = -1;
+
+    constructor(
+        readonly uri: vscode.Uri,
+        private _data: MatFileData,
+        private readonly _isDirty = false
+    ) {}
+
+    get data(): MatFileData { return this._data; }
+
+    get filePath(): string { return this.uri.fsPath; }
+
+    /** Update the data in-place (e.g. after reload). Resets edit history. */
+    setData(data: MatFileData): void {
+        this._data = data;
+        this._edits = [];
+        this._editIndex = -1;
+    }
+
+    private fireEdit(edit: MatEdit): void {
+        // Truncate any redo history.
+        this._edits = this._edits.slice(0, this._editIndex + 1);
+        this._edits.push(edit);
+        this._editIndex++;
+
+        this._onDidChange.fire({
+            document: this,
+            undo: () => this.undo(),
+            redo: () => this.redo(),
+            label: edit.label
+        });
+    }
+
+    private undo(): void {
+        if (this._editIndex < 0) { return; }
+        const edit = this._edits[this._editIndex];
+        edit.undo();
+        this._editIndex--;
+    }
+
+    private redo(): void {
+        if (this._editIndex >= this._edits.length - 1) { return; }
+        this._editIndex++;
+        const edit = this._edits[this._editIndex];
+        edit.redo();
+    }
+
+    /** Rename a top-level variable. */
+    renameVariable(oldName: string, newName: string): boolean {
+        if (oldName === newName || !(oldName in this._data) || newName in this._data) {
+            return false;
+        }
+        const value = this._data[oldName];
+        const apply = () => {
+            delete (this._data as any)[oldName];
+            (this._data as any)[newName] = value;
+        };
+        const revert = () => {
+            delete (this._data as any)[newName];
+            (this._data as any)[oldName] = value;
+        };
+        apply();
+        this.fireEdit({ label: `Rename ${oldName} → ${newName}`, undo: revert, redo: apply });
+        return true;
+    }
+
+    /** Delete a top-level variable. */
+    deleteVariable(name: string): boolean {
+        if (!(name in this._data)) { return false; }
+        const value = this._data[name];
+        const apply = () => { delete (this._data as any)[name]; };
+        const revert = () => { (this._data as any)[name] = value; };
+        apply();
+        this.fireEdit({ label: `Delete ${name}`, undo: revert, redo: apply });
+        return true;
+    }
+
+    /** Add a new top-level variable. */
+    addVariable(name: string, value: any): boolean {
+        if (name in this._data) { return false; }
+        const apply = () => { (this._data as any)[name] = value; };
+        const revert = () => { delete (this._data as any)[name]; };
+        apply();
+        this.fireEdit({ label: `Add ${name}`, undo: revert, redo: apply });
+        return true;
+    }
+
+    dispose(): void {
+        this._onDidChange.dispose();
+    }
+}
+
+export class MatFileEditorProvider implements vscode.CustomEditorProvider<MatEditableDocument> {
     /**
      * Per-document message listeners.
      *
@@ -23,6 +132,12 @@ export class MatFileEditorProvider implements vscode.CustomReadonlyEditorProvide
      * every open editor keeps its own listener for its lifetime.
      */
     private readonly messageListeners = new Map<string, vscode.Disposable>();
+
+    /** Track open documents by file path so commands can find the active one. */
+    private static readonly documents = new Map<string, MatEditableDocument>();
+
+    private readonly _onDidChangeCustomDocument = new vscode.EventEmitter<vscode.CustomDocumentEditEvent<MatEditableDocument>>();
+    readonly onDidChangeCustomDocument = this._onDidChangeCustomDocument.event;
 
     constructor(
         private readonly context: vscode.ExtensionContext,
@@ -38,19 +153,31 @@ export class MatFileEditorProvider implements vscode.CustomReadonlyEditorProvide
         this.messageListeners.clear();
     }
 
+    /** Get the open document for a file path, if any. */
+    static getDocument(filePath: string): MatEditableDocument | undefined {
+        return MatFileEditorProvider.documents.get(filePath);
+    }
+
     public async openCustomDocument(
         uri: vscode.Uri,
         _openContext: vscode.CustomDocumentOpenContext,
         _token: vscode.CancellationToken
-    ): Promise<vscode.CustomDocument> {
-        return {
-            uri,
-            dispose: () => {}
-        } as vscode.CustomDocument;
+    ): Promise<MatEditableDocument> {
+        // Pre-populate with cached data if available; the actual parse happens
+        // in resolveCustomEditor. This keeps openCustomDocument fast.
+        const cached = cacheFileData(uri.fsPath);
+        const doc = new MatEditableDocument(uri, cached || {});
+        MatFileEditorProvider.documents.set(uri.fsPath, doc);
+
+        doc.onDidChange((e) => {
+            this._onDidChangeCustomDocument.fire(e);
+        });
+
+        return doc;
     }
 
     public async resolveCustomEditor(
-        document: vscode.CustomDocument,
+        document: MatEditableDocument,
         webviewPanel: vscode.WebviewPanel,
         _token: vscode.CancellationToken
     ): Promise<void> {
@@ -91,6 +218,7 @@ export class MatFileEditorProvider implements vscode.CustomReadonlyEditorProvide
                 l.dispose();
                 this.messageListeners.delete(filePath);
             }
+            MatFileEditorProvider.documents.delete(filePath);
             // Only clear the global active-panel pointer if this panel is
             // still the one registered as active. Otherwise we'd clobber a
             // newer panel that has since become active.
@@ -113,7 +241,61 @@ export class MatFileEditorProvider implements vscode.CustomReadonlyEditorProvide
             }
         });
 
-        await this.handleLoadFile(filePath, webviewPanel);
+        await this.handleLoadFile(filePath, webviewPanel, document);
+    }
+
+    // --- CustomEditorProvider save/revert/backup ---
+
+    public async saveCustomDocument(
+        document: MatEditableDocument,
+        _cancellation: vscode.CancellationToken
+    ): Promise<void> {
+        const result = await this.pythonBridge.saveFile(document.filePath, document.data);
+        if (!result.success) {
+            throw new Error(result.error || 'Failed to save MAT file');
+        }
+        // Update the cache so subsequent reads reflect the saved state.
+        cacheFileData(document.filePath, document.data);
+    }
+
+    public async saveCustomDocumentAs(
+        document: MatEditableDocument,
+        destination: vscode.Uri,
+        _cancellation: vscode.CancellationToken
+    ): Promise<void> {
+        const result = await this.pythonBridge.saveFile(destination.fsPath, document.data);
+        if (!result.success) {
+            throw new Error(result.error || 'Failed to save MAT file');
+        }
+    }
+
+    public async revertCustomDocument(
+        document: MatEditableDocument,
+        _cancellation: vscode.CancellationToken
+    ): Promise<void> {
+        // Reload from disk.
+        const result = await this.pythonBridge.parseFile(document.filePath);
+        if (result.success && result.data) {
+            document.setData(result.data);
+            cacheFileData(document.filePath, result.data);
+            updateTreeData(result.data);
+        }
+    }
+
+    public async backupCustomDocument(
+        document: MatEditableDocument,
+        context: vscode.CustomDocumentBackupContext,
+        _cancellation: vscode.CancellationToken
+    ): Promise<vscode.CustomDocumentBackup> {
+        // Write a backup to a temp file so VS Code can restore on hot-exit.
+        const backupPath = path.join(context.destination.fsPath, 'backup.mat');
+        await this.pythonBridge.saveFile(backupPath, document.data);
+        return {
+            id: document.uri.toString(),
+            delete: () => {
+                try { require('fs').unlinkSync(backupPath); } catch { /* ignore */ }
+            }
+        };
     }
 
     private createMessageHandler(filePath: string, webviewPanel: vscode.WebviewPanel) {
@@ -172,7 +354,7 @@ export class MatFileEditorProvider implements vscode.CustomReadonlyEditorProvide
         };
     }
 
-    private async handleLoadFile(filePath: string, webviewPanel: vscode.WebviewPanel, retryCount: number = 0) {
+    private async handleLoadFile(filePath: string, webviewPanel: vscode.WebviewPanel, document?: MatEditableDocument, retryCount: number = 0) {
         const MAX_RETRIES = 3;
 
         try {
@@ -185,6 +367,9 @@ export class MatFileEditorProvider implements vscode.CustomReadonlyEditorProvide
             if (result.success && result.data) {
                 cacheFileData(filePath, result.data);
                 updateTreeData(result.data);
+                if (document) {
+                    document.setData(result.data);
+                }
                 const fileName = path.basename(filePath);
                 const varCount = Object.keys(result.data).length;
                 updateStatusBar(fileName, varCount, null, null);
@@ -215,7 +400,7 @@ export class MatFileEditorProvider implements vscode.CustomReadonlyEditorProvide
             if (isRetryable && retryCount < MAX_RETRIES) {
                 const delay = 2000 * Math.pow(2, retryCount);
                 await new Promise(resolve => setTimeout(resolve, delay));
-                await this.handleLoadFile(filePath, webviewPanel, retryCount + 1);
+                await this.handleLoadFile(filePath, webviewPanel, document, retryCount + 1);
             }
         }
     }

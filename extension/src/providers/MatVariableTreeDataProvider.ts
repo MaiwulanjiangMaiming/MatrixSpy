@@ -67,6 +67,12 @@ export class MatVariableTreeDataProvider implements vscode.TreeDataProvider<MatT
         }
 
         const value = element.metadata?.value;
+        if (value && typeof value === 'object' && value._type === 'cell') {
+            // MATLAB cell array: children are the indexed elements {1}, {2}, ...
+            const elements = Array.isArray(value.data) ? value.data : [];
+            return elements.map((el: any, idx: number) =>
+                this.createTreeItem(`{${idx + 1}}`, el, element.label as string));
+        }
         if (value && typeof value === 'object' && value._type !== 'ndarray' && value._type !== 'complex') {
             const keys = Object.keys(value).filter(k => k !== '_type');
             return keys.map(key => this.createTreeItem(key, value[key], element.label as string));
@@ -81,8 +87,9 @@ export class MatVariableTreeDataProvider implements vscode.TreeDataProvider<MatT
         const path = parentPath ? `${parentPath}.${name}` : name;
 
         const isStruct = value && typeof value === 'object' &&
-            value._type !== 'ndarray' && value._type !== 'complex';
-        const hasChildren = isStruct && Object.keys(value).some(k => k !== '_type');
+            value._type !== 'ndarray' && value._type !== 'complex' && value._type !== 'cell';
+        const isCell = value && value._type === 'cell' && Array.isArray(value.data) && value.data.length > 0;
+        const hasChildren = (isStruct && Object.keys(value).some(k => k !== '_type')) || isCell;
 
         const item = new MatTreeItem(
             name,
@@ -106,6 +113,18 @@ export class MatVariableTreeDataProvider implements vscode.TreeDataProvider<MatT
         if (typeof value === 'number') {return 'number';}
         if (typeof value === 'string') {return 'string';}
         if (value && value._type === 'complex') {return 'complex';}
+        if (value && value._type === 'sparse') {
+            const shape = value.shape;
+            const nnz = value.nnz;
+            if (Array.isArray(shape) && shape.length === 2) {return `${shape[0]}×${shape[1]} sparse (${nnz} nz)`;}
+            return `sparse (${nnz} nz)`;
+        }
+        if (value && value._type === 'cell') {
+            const shape = value.shape;
+            if (Array.isArray(shape) && shape.length === 1) {return `${shape[0]} cell`;}
+            if (Array.isArray(shape)) {return shape.join('×') + ' cell';}
+            return 'cell';
+        }
         if (value && value._type === 'ndarray') {
             const shape = value.shape;
             if (shape.length === 1) {return `${shape[0]}`;}
@@ -123,6 +142,8 @@ export class MatVariableTreeDataProvider implements vscode.TreeDataProvider<MatT
         if (typeof value === 'number') {return new vscode.ThemeIcon('symbol-numeric');}
         if (typeof value === 'string') {return new vscode.ThemeIcon('symbol-string');}
         if (value && value._type === 'complex') {return new vscode.ThemeIcon('symbol-operator');}
+        if (value && value._type === 'sparse') {return new vscode.ThemeIcon('diff');}
+        if (value && value._type === 'cell') {return new vscode.ThemeIcon('symbols');}
         if (value && value._type === 'ndarray') {
             if (value.shape.length === 1) {return new vscode.ThemeIcon('graph-line');}
             if (value.shape.length === 2) {return new vscode.ThemeIcon('table');}
@@ -137,6 +158,51 @@ export class MatVariableTreeDataProvider implements vscode.TreeDataProvider<MatT
         md.supportThemeIcons = true;
         md.isTrusted = true;
 
+        if (value && value._type === 'sparse') {
+            const shape = Array.isArray(value.shape) ? value.shape.join('×') : '?';
+            const nnz = value.nnz || 0;
+            const size = value.size || 0;
+            const sparsity = typeof value.sparsity === 'number' ? (value.sparsity * 100).toFixed(2) : '?';
+            const fmt = value.format || 'sparse';
+            md.appendMarkdown(`**${name}** — \`${shape}\` sparse matrix (\`${fmt}\`)\n\n`);
+            md.appendMarkdown(`- **nnz**: ${nnz.toLocaleString()}\n`);
+            md.appendMarkdown(`- **density**: ${(100 - parseFloat(sparsity)).toFixed(2)}%\n`);
+            md.appendMarkdown(`- **dtype**: ${value.dtype || '?'}\n`);
+            const stats = value.statistics;
+            if (stats && typeof stats.min === 'number') {
+                md.appendMarkdown(`- **nonzero min**: ${stats.min}\n`);
+                md.appendMarkdown(`- **nonzero max**: ${stats.max}\n`);
+                md.appendMarkdown(`- **nonzero mean**: ${stats.mean}\n`);
+            }
+            if (value.data === null) {
+                md.appendMarkdown(`\n*Data not inlined (too large). Use scipy/MATLAB to access.*`);
+            }
+            return md;
+        }
+        if (value && value._type === 'cell') {
+            const shape = Array.isArray(value.shape) ? value.shape.join('×') : '?';
+            const size = typeof value.size === 'number' ? value.size : (Array.isArray(value.data) ? value.data.length : 0);
+            md.appendMarkdown(`**${name}** — \`${shape}\` cell array (${size} element${size === 1 ? '' : 's'})`);
+            // Summarize element types so users can see what's inside without expanding.
+            const elements = Array.isArray(value.data) ? value.data : [];
+            if (elements.length > 0) {
+                const typeCounts: Record<string, number> = {};
+                for (const el of elements) {
+                    let t: string;
+                    if (el && typeof el === 'object') {
+                        t = el._type || 'struct';
+                    } else {
+                        t = typeof el;
+                    }
+                    typeCounts[t] = (typeCounts[t] || 0) + 1;
+                }
+                const summary = Object.entries(typeCounts)
+                    .map(([t, n]) => `${n}× ${t}`)
+                    .join(', ');
+                md.appendMarkdown(`\n\n\`${summary}\``);
+            }
+            return md;
+        }
         if (value && value._type === 'ndarray') {
             const shape = value.shape.join('×');
             const dtype = value.dtype || 'unknown';

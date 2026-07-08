@@ -441,8 +441,146 @@ function registerCommands(context: vscode.ExtensionContext): void {
             const summary = buildVariableSummary(varPath, value);
             await vscode.env.clipboard.writeText(summary);
             vscode.window.showInformationMessage(localize('summaryCopied', 'Copied summary of {0}', varPath));
+        }),
+        // --- v2.0.0 editable document commands ---
+        vscode.commands.registerCommand('matrixspy.renameVariable', async (item?: MatTreeItem) => {
+            if (!item || !item.metadata) {
+                vscode.window.showInformationMessage(localize('noVariableSelected', 'No variable selected.'));
+                return;
+            }
+            const varPath = item.metadata.path;
+            // Only top-level variables can be renamed in v2.0.0; nested
+            // fields would require updating every downstream path.
+            if (varPath.includes('.')) {
+                vscode.window.showWarningMessage(localize('renameTopLevelOnly', 'Only top-level variables can be renamed in this version.'));
+                return;
+            }
+            const oldName = varPath;
+            const newName = await vscode.window.showInputBox({
+                prompt: localize('renamePrompt', 'Enter new variable name'),
+                value: oldName,
+                validateInput: (v) => {
+                    if (!v || v === oldName) { return localize('renameSameName', 'New name must differ from old name'); }
+                    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(v)) { return localize('renameInvalid', 'Invalid MATLAB variable name'); }
+                    return null;
+                }
+            });
+            if (!newName) { return; }
+
+            const filePath = getActiveMatFilePath();
+            if (!filePath) {
+                vscode.window.showWarningMessage(localize('noActiveFile', 'No active MAT file.'));
+                return;
+            }
+            const doc = MatFileEditorProvider.getDocument(filePath);
+            if (!doc) {
+                vscode.window.showWarningMessage(localize('docNotOpen', 'Document is not open for editing.'));
+                return;
+            }
+            if (doc.renameVariable(oldName, newName)) {
+                cacheFileData(filePath, doc.data);
+                updateTreeData(doc.data);
+                refreshActiveWebview(filePath, doc.data);
+                sendTelemetry('variableRenamed', {});
+            } else {
+                vscode.window.showErrorMessage(localize('renameFailed', 'Rename failed (name may already exist).'));
+            }
+        }),
+        vscode.commands.registerCommand('matrixspy.deleteVariable', async (item?: MatTreeItem) => {
+            if (!item || !item.metadata) {
+                vscode.window.showInformationMessage(localize('noVariableSelected', 'No variable selected.'));
+                return;
+            }
+            const varPath = item.metadata.path;
+            if (varPath.includes('.')) {
+                vscode.window.showWarningMessage(localize('deleteTopLevelOnly', 'Only top-level variables can be deleted in this version.'));
+                return;
+            }
+            const confirm = await vscode.window.showWarningMessage(
+                localize('deleteConfirm', 'Delete variable "{0}"?', varPath),
+                { modal: true },
+                localize('delete', 'Delete')
+            );
+            if (confirm !== localize('delete', 'Delete')) { return; }
+
+            const filePath = getActiveMatFilePath();
+            if (!filePath) {
+                vscode.window.showWarningMessage(localize('noActiveFile', 'No active MAT file.'));
+                return;
+            }
+            const doc = MatFileEditorProvider.getDocument(filePath);
+            if (!doc) {
+                vscode.window.showWarningMessage(localize('docNotOpen', 'Document is not open for editing.'));
+                return;
+            }
+            if (doc.deleteVariable(varPath)) {
+                cacheFileData(filePath, doc.data);
+                updateTreeData(doc.data);
+                refreshActiveWebview(filePath, doc.data);
+                sendTelemetry('variableDeleted', {});
+            }
+        }),
+        vscode.commands.registerCommand('matrixspy.addVariable', async () => {
+            const filePath = getActiveMatFilePath();
+            if (!filePath) {
+                vscode.window.showWarningMessage(localize('noActiveFile', 'No active MAT file.'));
+                return;
+            }
+            const doc = MatFileEditorProvider.getDocument(filePath);
+            if (!doc) {
+                vscode.window.showWarningMessage(localize('docNotOpen', 'Document is not open for editing.'));
+                return;
+            }
+            const name = await vscode.window.showInputBox({
+                prompt: localize('addPrompt', 'Enter new variable name'),
+                validateInput: (v) => {
+                    if (!v) { return localize('addEmptyName', 'Name cannot be empty'); }
+                    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(v)) { return localize('addInvalid', 'Invalid MATLAB variable name'); }
+                    if (v in doc.data) { return localize('addExists', 'Variable already exists'); }
+                    return null;
+                }
+            });
+            if (!name) { return; }
+
+            const typePick = await vscode.window.showQuickPick(
+                [
+                    { label: localize('addTypeScalar', 'Scalar (0)'), description: 'float64 0', value: 0 },
+                    { label: localize('addTypeString', 'String (empty)'), description: '""', value: '' },
+                    { label: localize('addTypeZeros', '1x1 zeros array'), description: 'float64 [1,1]', value: { _type: 'ndarray', shape: [1, 1], dtype: 'float64', data: [[0]] } },
+                    { label: localize('addTypeStruct', 'Empty struct'), description: '{}', value: { _type: 'struct' } }
+                ],
+                { placeHolder: localize('addTypePrompt', 'Select initial value type') }
+            );
+            if (!typePick) { return; }
+
+            if (doc.addVariable(name, typePick.value)) {
+                cacheFileData(filePath, doc.data);
+                updateTreeData(doc.data);
+                refreshActiveWebview(filePath, doc.data);
+                sendTelemetry('variableAdded', { type: typePick.label });
+            }
         })
     );
+}
+
+/** Resolve the file path of the currently-active MAT editor tab, or null. */
+function getActiveMatFilePath(): string | null {
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+    if (tab?.input instanceof vscode.TabInputCustom && tab.input.viewType === 'matrixspy.matFile') {
+        return tab.input.uri.fsPath;
+    }
+    return null;
+}
+
+/** Push an updated variable tree to the active webview so edits show immediately. */
+function refreshActiveWebview(filePath: string, data: MatFileData): void {
+    if (currentWebviewPanel) {
+        currentWebviewPanel.webview.postMessage({
+            command: 'fileLoaded',
+            data: { success: true, data, file_path: filePath },
+            customColormaps: vscode.workspace.getConfiguration('matrixspy').get<Record<string, number[][]>>('customColormaps', {})
+        });
+    }
 }
 
 /** Build a plain-text summary of a MAT variable for clipboard copy. */

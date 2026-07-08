@@ -7,6 +7,11 @@ from dataclasses import dataclass
 import json
 import base64
 import h5py
+try:
+    import scipy.sparse as sp
+    _HAS_SCIPY_SPARSE = True
+except ImportError:
+    _HAS_SCIPY_SPARSE = False
 
 # Suppress numpy RuntimeWarnings that are expected when computing
 # statistics on all-NaN or all-Inf arrays (e.g. nanmin of [NaN, NaN]).
@@ -47,7 +52,7 @@ class HighPerfMatParser:
 
     MAX_ARRAY_ELEMENTS = 100_000_000
 
-    def __init__(self, max_preview_size: int = 1000000) -> None:
+    def __init__(self, max_preview_size: int = 50000) -> None:
         self.max_preview_size = max_preview_size
 
     def parse_file(self, file_path: str, progress_callback=None) -> Dict[str, Any]:
@@ -438,6 +443,14 @@ class HighPerfMatParser:
                       force_load: bool = False) -> Any:
         if value is None:
             return None
+        # MATLAB sparse matrices arrive as scipy.sparse objects. Without
+        # this branch they fall through to `str(value)`, producing a
+        # multi-megabyte repr string that bloats the JSON response and
+        # breaks the webview. Sparse data is serialized as metadata only;
+        # the underlying values are NOT inlined (too large for typical
+        # GROG/NUFFT operators which can have millions of nonzeros).
+        if _HAS_SCIPY_SPARSE and sp.issparse(value):
+            return self._process_sparse(value)
         if isinstance(value, np.ndarray):
             return self._process_array(value, force_load)
         elif isinstance(value, (np.integer,)):
@@ -471,8 +484,17 @@ class HighPerfMatParser:
                    for k, v in value.items() if k != '_type'}
             }
         elif isinstance(value, (list, tuple)):
-            return [self._process_value(v, is_root=False, force_load=force_load)
-                   for v in value]
+            # mat73 sometimes returns MATLAB cell arrays as plain Python
+            # lists (not object ndarrays). Wrap as a 'cell' so the TS side
+            # recognizes the type and can render indexable elements.
+            return {
+                '_type': 'cell',
+                'shape': [len(value)],
+                'size': len(value),
+                'dtype': 'cell',
+                'data': [self._process_value(v, is_root=False, force_load=force_load)
+                         for v in value]
+            }
         elif hasattr(value, '_fieldnames'):
             result = {'_type': 'struct'}
             for field in value._fieldnames:
@@ -496,6 +518,15 @@ class HighPerfMatParser:
             return str(value)
 
     def _process_array(self, arr: np.ndarray, force_load: bool = False) -> Dict[str, Any]:
+        # MATLAB cell arrays arrive as object-dtype ndarrays. They cannot be
+        # treated as numeric arrays (arr.tolist() would yield nested Python
+        # objects, not numbers), so we serialize them as a dedicated 'cell'
+        # type whose elements are recursively processed. This keeps the
+        # tree/webview rendering consistent: a cell shows up as an indexable
+        # node {1,2,...} rather than being mislabeled as a struct.
+        if arr.dtype == object:
+            return self._process_cell_array(arr)
+
         result = {
             '_type': 'ndarray',
             'shape': list(arr.shape),
@@ -509,15 +540,26 @@ class HighPerfMatParser:
             result['statistics'] = None
             return result
 
-        should_load = force_load or arr.size <= self.max_preview_size
+        # Complex arrays are ~10x more expensive in JSON than real arrays
+        # (each element becomes {real, imag, _type} ≈ 80 bytes vs ~8 bytes
+        # for a real float). Use a tighter preview threshold for complex
+        # arrays so a 107K-element complex64 (which is <1M real threshold)
+        # does not blow up the JSON to tens of megabytes.
+        is_complex = np.iscomplexobj(arr)
+        if is_complex:
+            preview_limit = min(self.max_preview_size, 10000)
+        else:
+            preview_limit = self.max_preview_size
+
+        should_load = force_load or arr.size <= preview_limit
 
         if should_load:
-            if np.iscomplexobj(arr):
+            if is_complex:
                 result['complex'] = True
                 complex_data = self._convert_complex_array(arr)
                 if complex_data is None:
                     result['data'] = None
-                    result['error'] = 'Complex array exceeds 1M element preview limit'
+                    result['error'] = 'Complex array exceeds preview limit'
                 else:
                     result['data'] = complex_data
             else:
@@ -526,6 +568,85 @@ class HighPerfMatParser:
         else:
             result['data'] = None
             result['statistics'] = self._get_stats(arr)
+
+        return result
+
+    def _process_cell_array(self, arr: np.ndarray) -> Dict[str, Any]:
+        """Serialize a MATLAB cell array (object-dtype ndarray).
+
+        Cell arrays are returned as ``{_type: 'cell', shape, size, data}``
+        where ``data`` is a flat list of recursively-processed elements in
+        row-major order. We do not preserve the nested shape in ``data``
+        because the tree view indexes by position; ``shape`` is kept so the
+        UI can display the original dimensions.
+        """
+        size = int(arr.size)
+        result: Dict[str, Any] = {
+            '_type': 'cell',
+            'shape': list(arr.shape),
+            'size': size,
+            'dtype': 'cell',
+        }
+        if size > self.MAX_ARRAY_ELEMENTS:
+            result['data'] = None
+            result['error'] = 'Cell array exceeds maximum size limit'
+            return result
+        # Flatten in row-major order; each element is recursively processed
+        # so nested structs/ndarrays/cells get their own _type marker.
+        flat = arr.flatten()
+        result['data'] = [self._process_value(v) for v in flat]
+        return result
+
+    def _process_sparse(self, mat: Any) -> Dict[str, Any]:
+        """Serialize a scipy.sparse matrix as metadata + optional small preview.
+
+        Sparse matrices (e.g. GROG/NUFFT gridding operators) can have
+        millions of nonzeros and must NOT be inlined as JSON. We serialize
+        the shape, dtype, nnz, and format, and compute statistics over the
+        nonzero values. For small sparse matrices (nnz <= 10000) we also
+        inline COO triplets so the value can be round-tripped on save.
+        """
+        shape = list(mat.shape)
+        dtype = str(mat.dtype)
+        nnz = int(mat.nnz)
+        fmt = mat.format if hasattr(mat, 'format') and mat.format else 'sparse'
+
+        result: Dict[str, Any] = {
+            '_type': 'sparse',
+            'shape': shape,
+            'dtype': dtype,
+            'size': int(mat.size),
+            'nnz': nnz,
+            'format': fmt,
+            'sparsity': 1.0 - (nnz / mat.size) if mat.size else 1.0,
+        }
+
+        # Statistics over nonzero values only.
+        if nnz > 0:
+            try:
+                vals = mat.data
+                result['statistics'] = self._get_stats(np.asarray(vals))
+            except Exception as e:
+                result['statistics'] = None
+                result['error'] = f'stats error: {e}'
+        else:
+            result['statistics'] = None
+
+        # Small sparse matrices: inline COO triplets so they can be
+        # rebuilt on save. Large ones: data=None (lazy; cannot save).
+        if nnz <= 10000 and mat.size <= 100000:
+            coo = mat.tocoo()
+            result['data'] = {
+                'row': coo.row.tolist(),
+                'col': coo.col.tolist(),
+                'val': self._replace_nan_inf(coo.data.tolist())
+                                   if np.issubdtype(coo.data.dtype, np.floating)
+                                   else coo.data.tolist(),
+            }
+        else:
+            result['data'] = None
+            result['note'] = ('Sparse matrix too large to inline. '
+                              'Use MATLAB/scipy to access full data.')
 
         return result
 
@@ -966,6 +1087,205 @@ class HighPerfMatParser:
 
         return result
 
+    def save_file(self, file_path: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Save a dictionary of variables back to a MAT file.
+
+        Converts the JSON-serialized representation (with _type tags,
+        "NaN"/"Inf" strings, complex as {real, imag}) back to numpy arrays
+        and writes using scipy.io.savemat in v7 (Level-5) format with
+        compression. This is a format downgrade for v7.3 files but is
+        functionally correct for editing common array types.
+        """
+        try:
+            mdict = {}
+            for name, value in data.items():
+                mdict[name] = self._json_to_matlab(value)
+
+            scipy.io.savemat(file_path, mdict, do_compression=True, format='5')
+            return {
+                'success': True,
+                'file_path': file_path,
+                'variable_count': len(mdict)
+            }
+        except Exception as e:
+            return {'success': False, 'error': str(e), 'code': 'SAVE_ERROR'}
+
+    def _json_to_matlab(self, value: Any) -> Any:
+        """Reverse of _process_value: convert JSON-serialized data back to
+        Python/numpy objects suitable for scipy.io.savemat."""
+        if value is None:
+            return None
+        if isinstance(value, (int, float, str, bool)):
+            return value
+        if not isinstance(value, dict):
+            return value
+
+        vtype = value.get('_type')
+
+        if vtype == 'complex':
+            return self._parse_complex_scalar(value)
+
+        if vtype == 'ndarray':
+            return self._json_to_ndarray(value)
+
+        if vtype == 'cell':
+            return self._json_to_cell(value)
+
+        if vtype == 'sparse':
+            return self._json_to_sparse(value)
+
+        if vtype == 'struct' or (vtype is None and isinstance(value, dict)):
+            result = {}
+            for key, val in value.items():
+                if key == '_type':
+                    continue
+                result[key] = self._json_to_matlab(val)
+            return result
+
+        return value
+
+    def _parse_complex_scalar(self, value: Dict[str, Any]) -> complex:
+        real = self._parse_numeric(value.get('real', 0))
+        imag = self._parse_numeric(value.get('imag', 0))
+        return complex(real, imag)
+
+    def _parse_numeric(self, val: Any) -> float:
+        """Parse a numeric value, handling "NaN"/"Inf"/"-Inf" strings."""
+        if isinstance(val, str):
+            if val == 'NaN':
+                return float('nan')
+            elif val == 'Inf':
+                return float('inf')
+            elif val == '-Inf':
+                return float('-inf')
+            try:
+                return float(val)
+            except ValueError:
+                return 0.0
+        return float(val)
+
+    def _json_to_cell(self, value: Dict[str, Any]) -> np.ndarray:
+        """Convert a JSON-serialized cell array back to an object ndarray.
+
+        Each element of ``data`` is recursively rebuilt via
+        :meth:`_json_to_matlab`, then reshaped to the original cell shape.
+        """
+        data = value.get('data') or []
+        shape = value.get('shape') or [len(data)]
+        elements = [self._json_to_matlab(v) for v in data]
+        # Build an object ndarray and reshape; scipy.io.savemat writes
+        # object ndarrays as MATLAB cell arrays.
+        arr = np.empty(len(elements), dtype=object)
+        for i, el in enumerate(elements):
+            arr[i] = el
+        try:
+            arr = arr.reshape(shape)
+        except ValueError:
+            # Shape mismatch (e.g. user edited data); keep flat.
+            arr = arr.reshape(-1)
+        return arr
+
+    def _json_to_sparse(self, value: Dict[str, Any]) -> Any:
+        """Rebuild a scipy.sparse matrix from its JSON serialization.
+
+        Only small sparse matrices (nnz <= 10000) were inlined with COO
+        triplets; larger ones have ``data=None`` and cannot be rebuilt —
+        in that case we raise so save_file surfaces a clear error rather
+        than silently writing a zero matrix.
+        """
+        if not _HAS_SCIPY_SPARSE:
+            raise RuntimeError('scipy.sparse not available; cannot rebuild sparse matrix')
+
+        coo_data = value.get('data')
+        if not isinstance(coo_data, dict) or 'row' not in coo_data:
+            raise ValueError(
+                'Cannot save sparse matrix: data was not inlined '
+                '(too large or lazy-loaded). Load via scipy to preserve it.'
+            )
+
+        row = np.asarray(coo_data.get('row', []), dtype=np.int64)
+        col = np.asarray(coo_data.get('col', []), dtype=np.int64)
+        val = self._restore_nan_inf(coo_data.get('val', []))
+        dtype_str = value.get('dtype', 'float64')
+
+        # Map dtype string back to numpy dtype.
+        dtype_map = {
+            'float64': np.float64, 'float32': np.float32,
+            'int64': np.int64, 'int32': np.int32, 'int16': np.int16, 'int8': np.int8,
+            'uint64': np.uint64, 'uint32': np.uint32,
+            'uint16': np.uint16, 'uint8': np.uint8,
+            'complex128': np.complex128, 'complex64': np.complex64,
+        }
+        dt = dtype_map.get(dtype_str, np.float64)
+
+        shape = tuple(value.get('shape', [0, 0]))
+        sm = sp.coo_matrix((np.asarray(val, dtype=dt), (row, col)), shape=shape)
+        fmt = value.get('format', 'coo')
+        if fmt == 'csr':
+            return sm.tocsr()
+        elif fmt == 'csc':
+            return sm.tocsc()
+        return sm
+
+    def _json_to_ndarray(self, value: Dict[str, Any]) -> np.ndarray:
+        """Convert a JSON-serialized ndarray back to a numpy array."""
+        data = value.get('data')
+        is_complex = value.get('complex', False)
+        dtype_str = value.get('dtype', '')
+
+        # Lazy-loaded large arrays have data=None and cannot be reconstructed.
+        if data is None:
+            raise ValueError(
+                'Cannot save array with no data (lazy-loaded). '
+                'Load the full array before saving.'
+            )
+
+        if is_complex:
+            return self._json_to_complex_array(data)
+
+        data = self._restore_nan_inf(data)
+        if dtype_str and dtype_str.startswith('float'):
+            arr = np.array(data, dtype=np.float64)
+        elif dtype_str and dtype_str.startswith('int'):
+            arr = np.array(data, dtype=np.int64)
+        elif dtype_str and dtype_str.startswith('uint'):
+            arr = np.array(data, dtype=np.uint64)
+        elif dtype_str == 'bool':
+            arr = np.array(data, dtype=np.bool_)
+        else:
+            arr = np.array(data)
+        return arr
+
+    def _json_to_complex_array(self, data: Any) -> np.ndarray:
+        """Convert a nested list of {real, imag, _type: complex} objects
+        back to a complex numpy array."""
+
+        def convert(item):
+            if isinstance(item, list):
+                return [convert(x) for x in item]
+            elif isinstance(item, dict) and item.get('_type') == 'complex':
+                real = self._parse_numeric(item.get('real', 0))
+                imag = self._parse_numeric(item.get('imag', 0))
+                return complex(real, imag)
+            return item
+
+        return np.array(convert(data), dtype=np.complex128)
+
+    def _restore_nan_inf(self, data: Any) -> Any:
+        """Reverse of _replace_nan_inf: convert "NaN"/"Inf"/"-Inf" strings
+        back to actual float values."""
+        if isinstance(data, list):
+            return [self._restore_nan_inf(item) for item in data]
+        elif isinstance(data, str):
+            if data == 'NaN':
+                return float('nan')
+            elif data == 'Inf':
+                return float('inf')
+            elif data == '-Inf':
+                return float('-inf')
+            return data
+        return data
+
     def _detect_version(self, file_path: str) -> str:
         with open(file_path, 'rb') as f:
             header = f.read(128)
@@ -1072,6 +1392,14 @@ def daemon_main() -> None:
                     _respond({'error': 'Missing required fields: path, variable, dest_path', 'code': 'VALIDATION_ERROR'}, request_id)
                     return
                 result = parser.export_xlsx(src_path, variable, dest_path)
+                _respond(result, request_id)
+            elif action == 'save_file':
+                save_path = request.get('path', '')
+                save_data = request.get('data', {})
+                if not save_path:
+                    _respond({'success': False, 'error': 'Missing required field: path', 'code': 'VALIDATION_ERROR'}, request_id)
+                    return
+                result = parser.save_file(save_path, save_data)
                 _respond(result, request_id)
             else:
                 _respond({'error': f'Unknown action: {action}', 'code': 'UNKNOWN_ACTION'}, request_id)

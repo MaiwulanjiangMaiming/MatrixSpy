@@ -2,7 +2,7 @@
   "name": "matrixspy",
   "displayName": "MatrixSpy",
   "description": "A powerful VS Code extension for exploring, visualizing, and exporting MATLAB .mat files. Supports all versions (v4-v7.3), image mat data, interactive plotting, and export to CSV/JSON/NumPy. Right-click any .mat file to open!",
-  "version": "1.5.11",
+  "version": "1.5.12",
   "publisher": "maiwulanjiangmaiming",
   "repository": {
     "type": "git",
@@ -100,6 +100,32 @@
         "command": "matrixspy.copySummary",
         "title": "%command.matrixspy.copySummary.title%",
         "category": "MatrixSpy"
+      },
+      {
+        "command": "matrixspy.renameVariable",
+        "title": "%command.matrixspy.renameVariable.title%",
+        "category": "MatrixSpy",
+        "icon": "$(edit)",
+        "enablement": "matrixspy:hasActiveFile"
+      },
+      {
+        "command": "matrixspy.deleteVariable",
+        "title": "%command.matrixspy.deleteVariable.title%",
+        "category": "MatrixSpy",
+        "icon": "$(trash)",
+        "enablement": "matrixspy:hasActiveFile"
+      },
+      {
+        "command": "matrixspy.addVariable",
+        "title": "%command.matrixspy.addVariable.title%",
+        "category": "MatrixSpy",
+        "icon": "$(add)",
+        "enablement": "matrixspy:hasActiveFile"
+      },
+      {
+        "command": "matrixspy.showVariable",
+        "title": "%command.matrixspy.showVariable.title%",
+        "category": "MatrixSpy"
       }
     ],
     "viewsContainers": {
@@ -172,6 +198,18 @@
         {
           "command": "matrixspy.showVariable",
           "when": "false"
+        },
+        {
+          "command": "matrixspy.renameVariable",
+          "when": "matrixspy:hasActiveFile"
+        },
+        {
+          "command": "matrixspy.deleteVariable",
+          "when": "matrixspy:hasActiveFile"
+        },
+        {
+          "command": "matrixspy.addVariable",
+          "when": "matrixspy:hasActiveFile"
         }
       ],
       "view/title": [
@@ -184,6 +222,11 @@
           "command": "matrixspy.openRecent",
           "when": "view == matrixspyVariables",
           "group": "navigation"
+        },
+        {
+          "command": "matrixspy.addVariable",
+          "when": "view == matrixspyVariables && matrixspy:hasActiveFile",
+          "group": "navigation"
         }
       ],
       "view/item/context": [
@@ -191,6 +234,16 @@
           "command": "matrixspy.copySummary",
           "when": "view == matrixspyVariables",
           "group": "1_copy@1"
+        },
+        {
+          "command": "matrixspy.renameVariable",
+          "when": "view == matrixspyVariables && matrixspy:hasActiveFile",
+          "group": "9_edit@1"
+        },
+        {
+          "command": "matrixspy.deleteVariable",
+          "when": "view == matrixspyVariables && matrixspy:hasActiveFile",
+          "group": "9_edit@2"
         }
       ]
     },

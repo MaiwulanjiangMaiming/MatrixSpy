@@ -427,6 +427,8 @@ function getVariableIcon(value) {
     if (typeof value === 'number') return '\\u{1F522}';
     if (typeof value === 'string') return '\\u{1F4DD}';
     if (value && value._type === 'complex') return '\\u{1F500}';
+    if (value && value._type === 'sparse') return '\\u{1F4CA}';
+    if (value && value._type === 'cell') return '\\u{1F4E6}';
     if (value && value._type === 'ndarray') {
         if (value.shape.length === 1) return '\\u{1F4C8}';
         if (value.shape.length === 2) return '\\u{1F4CA}';
@@ -480,11 +482,22 @@ function renderTreeItem(name, value, path, depth, highlightText) {
     var type = formatType(value);
     var icon = getVariableIcon(value);
     var isActive = state.currentActiveVariable === path;
-    var isStruct = value && typeof value === 'object' && value._type !== 'ndarray' && value._type !== 'complex';
+    var isStruct = value && typeof value === 'object' && value._type !== 'ndarray' && value._type !== 'complex' && value._type !== 'cell';
+    var isCell = value && value._type === 'cell' && Array.isArray(value.data) && value.data.length > 0;
     var isExpanded = state.expandedPaths[path];
 
-    var hasChildren = isStruct && Object.keys(value).some(function(k) { return k !== '_type'; });
-    var childKeys = hasChildren ? Object.keys(value).filter(function(k) { return k !== '_type'; }).sort() : [];
+    var hasChildren, childKeys;
+    if (isCell) {
+        // Cell arrays: children are indexed {1}, {2}, ...
+        hasChildren = true;
+        childKeys = value.data.map(function(_el, idx) { return '{' + (idx + 1) + '}'; });
+    } else if (isStruct) {
+        hasChildren = Object.keys(value).some(function(k) { return k !== '_type'; });
+        childKeys = hasChildren ? Object.keys(value).filter(function(k) { return k !== '_type'; }).sort() : [];
+    } else {
+        hasChildren = false;
+        childKeys = [];
+    }
 
     var displayName = escapeHtml(name);
     if (highlightText) {
@@ -516,7 +529,15 @@ function renderTreeItem(name, value, path, depth, highlightText) {
         html += '<div class="sidebar-tree-children expanded" role="group">';
         childKeys.forEach(function(childKey) {
             var childPath = path + '.' + childKey;
-            html += renderTreeItem(childKey, value[childKey], childPath, depth + 1, highlightText);
+            var childValue;
+            if (isCell) {
+                // Cell children live in value.data, keyed by position.
+                var cellIdx = parseInt(childKey.slice(1, -1), 10) - 1;
+                childValue = value.data[cellIdx];
+            } else {
+                childValue = value[childKey];
+            }
+            html += renderTreeItem(childKey, childValue, childPath, depth + 1, highlightText);
         });
         html += '</div>';
     }
@@ -558,10 +579,13 @@ function selectTreeItem(path) {
 
     for (var i = 0; i < parts.length; i++) {
         var part = parts[i];
-        if (value && typeof value === 'object') {
-            value = value[part];
+        if (!value || typeof value !== 'object') { return; }
+        // Cell-array children use {N} indexing into value.data.
+        var cellMatch = part.match(/^{([0-9]+)}$/);
+        if (cellMatch && value._type === 'cell' && Array.isArray(value.data)) {
+            value = value.data[parseInt(cellMatch[1], 10) - 1];
         } else {
-            return;
+            value = value[part];
         }
     }
 
@@ -642,6 +666,17 @@ function formatType(value) {
     if (typeof value === 'number') return 'number';
     if (typeof value === 'string') return 'string';
     if (value && value._type === 'complex') return 'complex';
+    if (value && value._type === 'sparse') {
+        if (!Array.isArray(value.shape)) return 'sparse';
+        var nnz = value.nnz || 0;
+        if (value.shape.length === 2) return value.shape[0] + '\\u00D7' + value.shape[1] + ' sparse (' + nnz + ' nz)';
+        return 'sparse (' + nnz + ' nz)';
+    }
+    if (value && value._type === 'cell') {
+        if (!Array.isArray(value.shape)) return 'cell';
+        if (value.shape.length === 1) return value.shape[0] + ' cell';
+        return value.shape.join('\\u00D7') + ' cell';
+    }
     if (value && value._type === 'ndarray') {
         if (value.shape.length === 1) return value.shape[0] + '\\u00D71';
         if (value.shape.length === 2) return value.shape[0] + '\\u00D7' + value.shape[1];
@@ -667,6 +702,12 @@ function formatFieldValue(value) {
         var imagNum2 = value.imag;
         var imagNonNeg2 = (typeof imagNum2 === 'number' && imagNum2 >= 0) || imagNum2 === 'Inf';
         return escapeHtml(String(value.real)) + (imagNonNeg2 ? '+' : '') + escapeHtml(String(value.imag)) + 'i';
+    } else if (value && value._type === 'cell') {
+        var n = Array.isArray(value.data) ? value.data.length : 0;
+        return escapeHtml('cell: ' + n + ' element' + (n === 1 ? '' : 's'));
+    } else if (value && value._type === 'sparse') {
+        var nnz = value.nnz || 0;
+        return escapeHtml('sparse: ' + (value.shape ? value.shape.join('\\u00D7') : '?') + ' \\u00B7 ' + nnz + ' nonzeros');
     } else if (value && value._type === 'ndarray') {
         return escapeHtml('ndarray: ' + value.shape.join('\\u00D7') + ' \\u00B7 ' + value.dtype);
     } else if (typeof value === 'object' && value !== null) {
@@ -2891,6 +2932,104 @@ function renderStruct(name, value) {
     return html;
 }
 
+function renderCell(name, value) {
+    var elements = Array.isArray(value.data) ? value.data : [];
+    var shapeStr = Array.isArray(value.shape) ? value.shape.join(' \\u00D7 ') : '?';
+
+    var html = '<div class="variable-preview">' +
+        '<div class="preview-header">' +
+        '<div class="preview-title">' + escapeHtml(name) + '</div>' +
+        '<div class="preview-meta">Cell Array \\u00B7 ' + shapeStr + ' \\u00B7 ' + elements.length + ' element' + (elements.length === 1 ? '' : 's') + '</div>' +
+        '</div>' +
+        '<div class="preview-content">' +
+        '<div class="struct-fields">';
+
+    elements.forEach(function(el, idx) {
+        html += '<div class="struct-field">' +
+            '<div class="struct-field-name">{' + (idx + 1) + '}</div>' +
+            '<div class="struct-field-meta">' + escapeHtml(formatType(el)) + '</div>' +
+            '<div class="struct-field-value">' +
+            formatFieldValue(el) +
+            '</div>' +
+            '</div>';
+    });
+
+    html += '</div></div></div>';
+    return html;
+}
+
+function renderSparse(name, value) {
+    var shape = Array.isArray(value.shape) ? value.shape.join(' \\u00D7 ') : '?';
+    var nnz = value.nnz || 0;
+    var size = value.size || 0;
+    var fmt = value.format || 'sparse';
+    var sparsityPct = typeof value.sparsity === 'number' ? (value.sparsity * 100).toFixed(2) : '?';
+    var densityPct = typeof value.sparsity === 'number' ? (100 - value.sparsity * 100).toFixed(2) : '?';
+
+    var html = '<div class="variable-preview">' +
+        '<div class="preview-header">' +
+        '<div class="preview-title">' + escapeHtml(name) + '</div>' +
+        '<div class="preview-meta">Sparse Matrix \\u00B7 ' + shape + ' \\u00B7 ' + fmt + '</div>' +
+        '</div>' +
+        '<div class="preview-content">' +
+        '<div class="struct-fields">';
+
+    html += '<div class="struct-field">' +
+        '<div class="struct-field-name">shape</div>' +
+        '<div class="struct-field-meta">tuple</div>' +
+        '<div class="struct-field-value">' + escapeHtml(shape) + '</div>' +
+        '</div>';
+    html += '<div class="struct-field">' +
+        '<div class="struct-field-name">dtype</div>' +
+        '<div class="struct-field-meta">str</div>' +
+        '<div class="struct-field-value">' + escapeHtml(value.dtype || '?') + '</div>' +
+        '</div>';
+    html += '<div class="struct-field">' +
+        '<div class="struct-field-name">nnz</div>' +
+        '<div class="struct-field-meta">int</div>' +
+        '<div class="struct-field-value">' + nnz.toLocaleString() + '</div>' +
+        '</div>';
+    html += '<div class="struct-field">' +
+        '<div class="struct-field-name">size</div>' +
+        '<div class="struct-field-meta">int</div>' +
+        '<div class="struct-field-value">' + (size || 0).toLocaleString() + '</div>' +
+        '</div>';
+    html += '<div class="struct-field">' +
+        '<div class="struct-field-name">density</div>' +
+        '<div class="struct-field-meta">float</div>' +
+        '<div class="struct-field-value">' + densityPct + '%</div>' +
+        '</div>';
+
+    var stats = value.statistics;
+    if (stats) {
+        html += '<div class="struct-field">' +
+            '<div class="struct-field-name">nonzero min</div>' +
+            '<div class="struct-field-meta">float</div>' +
+            '<div class="struct-field-value">' + (stats.min !== null ? stats.min : 'N/A') + '</div>' +
+            '</div>';
+        html += '<div class="struct-field">' +
+            '<div class="struct-field-name">nonzero max</div>' +
+            '<div class="struct-field-meta">float</div>' +
+            '<div class="struct-field-value">' + (stats.max !== null ? stats.max : 'N/A') + '</div>' +
+            '</div>';
+        html += '<div class="struct-field">' +
+            '<div class="struct-field-name">nonzero mean</div>' +
+            '<div class="struct-field-meta">float</div>' +
+            '<div class="struct-field-value">' + (stats.mean !== null ? stats.mean : 'N/A') + '</div>' +
+            '</div>';
+    }
+
+    if (value.data === null || value.data === undefined) {
+        html += '<div class="struct-field" style="grid-column: 1 / -1;">' +
+            '<div class="struct-field-name" style="color: var(--vscode-descriptionForeground); font-style: italic;">' +
+            'Data not inlined (too large). Use scipy/MATLAB to access full matrix.' +
+            '</div></div>';
+    }
+
+    html += '</div></div></div>';
+    return html;
+}
+
 function renderBreadcrumb() {
     if (!state.navigationPath || state.navigationPath.length <= 1) return '';
 
@@ -3176,6 +3315,10 @@ function renderPreview(name, value) {
             '<div style="padding: 20px; background: var(--vscode-list-hoverBackground); border-radius: 12px; font-family: monospace;">"' + escapeHtml(value) + '"</div>' +
             '</div>' +
             '</div>';
+    } else if (value && value._type === 'cell') {
+        return renderCell(name, value);
+    } else if (value && value._type === 'sparse') {
+        return renderSparse(name, value);
     } else if (value && value._type === 'complex') {
         return '<div class="variable-preview">' +
             '<div class="preview-header">' +

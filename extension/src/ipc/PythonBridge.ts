@@ -637,6 +637,28 @@ print(','.join(missing))`
         }
     }
 
+    async saveFile(filePath: string, data: any): Promise<any> {
+        if (this.disposed) {
+            throw createError('PythonBridge has been disposed', ERROR_CODES.UNKNOWN, null, false);
+        }
+
+        try {
+            const result = await this.sendRequest({
+                action: 'save_file',
+                path: filePath,
+                data: data
+            });
+            return result;
+        } catch (error) {
+            throw createError(
+                `Failed to save MAT file: ${error instanceof Error ? error.message : String(error)}`,
+                ERROR_CODES.UNKNOWN,
+                null,
+                false
+            );
+        }
+    }
+
     async exportHdf5(filePath: string, variableName: string, destPath: string): Promise<any> {
         if (this.disposed) {
             throw createError('PythonBridge has been disposed', ERROR_CODES.UNKNOWN, null, false);
