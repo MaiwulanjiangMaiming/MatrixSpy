@@ -317,12 +317,20 @@ export class MatFileEditorProvider implements vscode.CustomEditorProvider<MatEdi
                         error: sliceResult.success ? null : sliceResult.error
                     });
                 } catch (error) {
+                    // Normalize error to a string. PythonBridge.loadSlice can
+                    // throw an AppError (plain object) which is not an
+                    // instance of Error — String() would produce "[object Object]".
+                    const errMsg = (error && typeof error === 'object' && 'message' in error)
+                        ? (error as any).message
+                        : error instanceof Error
+                            ? error.message
+                            : String(error);
                     webviewPanel.webview.postMessage({
                         command: 'sliceLoaded',
                         variableName: message.variableName,
                         success: false,
                         data: null,
-                        error: error instanceof Error ? error.message : String(error)
+                        error: errMsg
                     });
                 }
             } else if (message.command === 'openExternal' && message.url) {

@@ -8,6 +8,15 @@ All notable changes to MatrixSpy will be documented in this file.
 - **New features**: y + 1, z = 0 (e.g., 1.2.1 → 1.3.0)
 - **Major updates**: x + 1, y = z = 0 (e.g., 1.x.x → 2.0.0)
 
+## [1.5.14] - 2026-07-09
+
+### Fixed
+
+- **v7.3 nested variable slice loading with dot-path** — The webview sends dot-separated paths (e.g. `scalar_K1.lrImages`) but `_load_v73_variable` only matched leaf names against HDF5 `/`-separated paths. Now Step 1 converts `.` → `/` for direct h5py path access, giving precise matches even when multiple structs share a leaf name (e.g. `scalar_K1/lrImages` vs `scalar_K10/lrImages`).
+- **HDF5 object-dtype (cell) references** — When Step 1 finds an object-dtype dataset (HDF5 reference wrapping a cell array), it no longer skips it silently. Instead it falls through to `_load_v73_via_mat73` which navigates the full dot-path through mat73-loaded data, correctly resolving cell-array wrappers (e.g. `scalar_K1.lrImages` which is a 1×1 cell containing a 256×256×5 complex128 array).
+- **Cell-indexed slice paths** — Webview paths ending in `.{N}` (e.g. `scalar_K1.lrImages.{1}`) are now parsed: the `{N}` suffix is stripped, and the 1-based index is used to extract the corresponding element from the resolved cell array before slicing.
+- **AppError propagation in slice error path** — `PythonBridge.loadSlice` throws `AppError` objects (plain objects with `message`, `code`, etc.) on failure, but `CustomEditorProvider`'s catch block used `error instanceof Error` which returns false for plain objects, causing `String(error)` → `"[object Object]"`. Now checks for `'message' in error` before falling back to `String()`.
+
 ## [1.5.13] - 2026-07-09
 
 ### Fixed

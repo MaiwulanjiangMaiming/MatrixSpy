@@ -1319,35 +1319,65 @@ class HighPerfMatParser:
         return data
 
     def _load_v73_variable(self, file_path: str, variable_name: str) -> Optional[np.ndarray]:
-        """Load a variable from a v7.3 (HDF5) MAT file by leaf name.
+        """Load a variable from a v7.3 (HDF5) MAT file by dot-path or leaf name.
 
-        Variables in v7.3 files are often nested inside HDF5 groups
-        (e.g. ``scalar_K1/lrImages``). The webview only sends the leaf
-        name (``lrImages``), so we search the full HDF5 tree for a
-        dataset whose path ends with ``/variable_name``. If multiple
-        matches exist, the first one found is returned.
+        The webview sends variable names using dot-separated paths that mirror
+        the variable tree (e.g. ``scalar_K1.lrImages``). HDF5 uses ``/`` as
+        separator (``scalar_K1/lrImages``). This method:
+
+        1. Tries the full HDF5 path (dot → slash conversion)
+        2. Falls back to leaf-name matching across the entire h5py tree
+        3. For object-dtype datasets, falls back to mat73 full-load search
         """
         import h5py
-        # Step 1: try mat73 with just the leaf name (handles simple cases).
+
+        # Convert webview dot-path to HDF5 slash-path
+        hdf5_path = variable_name.replace('.', '/')
+        leaf_name = variable_name.split('.')[-1]
+
+        # Detect and strip trailing cell-index segment (e.g. "lrImages.{1}"
+        # → "lrImages") so we look up the parent cell container.
+        cell_index = None
+        cell_match = leaf_name.match(r'^{(\d+)}$') if hasattr(leaf_name, 'match') else None
+        # Use regex on string
+        import re
+        m = re.match(r'^{(\d+)}$', leaf_name)
+        if m:
+            cell_index = int(m.group(1))
+            # Remove the .{N} suffix from both paths
+            parts = variable_name.split('.')
+            if len(parts) >= 2:
+                variable_name = '.'.join(parts[:-1])
+                hdf5_path = '/'.join(variable_name.split('.'))
+                leaf_name = variable_name.split('.')[-1]
+
+        # Step 1: Try direct HDF5 path access first (most precise).
+        with h5py.File(file_path, 'r') as f:
+            if hdf5_path in f:
+                obj = f[hdf5_path]
+                if isinstance(obj, h5py.Dataset) and obj.dtype != object:
+                    return self._read_hdf5_dataset(obj)
+                # Object dtype means this is an HDF5 reference wrapping
+                # a cell array. Fall through to mat73 which can resolve it.
+
+        # Step 2: Try mat73 with the leaf name (handles simple top-level vars).
         try:
             import mat73
-            data = mat73.loadmat(file_path, only_include=variable_name, use_attrdict=True)
-            value = data.get(variable_name)
+            data = mat73.loadmat(file_path, only_include=leaf_name, use_attrdict=True)
+            value = data.get(leaf_name)
             if value is not None:
                 return self._hdf5_to_ndarray(value)
         except Exception:
             pass
 
-        # Step 2: search h5py tree for matching leaf name.
+        # Step 3: Search h5py tree for matching leaf name.
         with h5py.File(file_path, 'r') as f:
             matches: list = []
             def _visitor(name, obj):
-                # Match leaf name: 'scalar_K1/lrImages' matches 'lrImages'
-                if name.split('/')[-1] == variable_name and isinstance(obj, h5py.Dataset):
+                if name.split('/')[-1] == leaf_name and isinstance(obj, h5py.Dataset):
                     # Prefer non-object datasets (actual data) over object
-                    # references (cell-array wrappers that require mat73 to
-                    # resolve). Object-dtype datasets have shape (1,1) and
-                    # contain HDF5 references, not actual array data.
+                    # references (cell-array wrappers). Also prefer the
+                    # dataset whose full path matches the requested dot-path.
                     if obj.dtype != object:
                         matches.insert(0, obj)  # prioritize non-object
                     else:
@@ -1362,23 +1392,66 @@ class HighPerfMatParser:
             # reference wrapping a cell array), fall back to mat73 which
             # can resolve references.
             if ds.dtype == object:
-                return self._load_v73_via_mat73(file_path, variable_name)
+                return self._load_v73_via_mat73(file_path, variable_name, cell_index)
 
             return self._read_hdf5_dataset(ds)
 
-    def _load_v73_via_mat73(self, file_path: str, variable_name: str) -> Optional[np.ndarray]:
-        """Load a variable via mat73 by searching all top-level structs.
+    def _load_v73_via_mat73(self, file_path: str, variable_name: str,
+                             cell_index: Optional[int] = None) -> Optional[np.ndarray]:
+        """Load a variable via mat73 by navigating the dot-path.
 
         For HDF5 object-dtype datasets (cell-array wrappers), mat73 can
-        resolve the internal references. We load each top-level group and
-        search its children for the target leaf name.
+        resolve the internal references. We navigate the full dot-path
+        (e.g. ``scalar_K1.lrImages``) through the mat73-loaded structure.
+        If ``cell_index`` is provided, we extract that 1-based element
+        from the resulting cell array.
         """
         import mat73
-        # Load everything and search for the leaf name in nested structs.
+        # Load everything and navigate the dot-path.
         full = mat73.loadmat(file_path, use_attrdict=True)
-        result = self._find_nested(full, variable_name)
-        if isinstance(result, np.ndarray):
-            return result
+
+        # Navigate dot-path segments through the loaded data.
+        parts = variable_name.split('.')
+        current = full
+        for part in parts:
+            if isinstance(current, dict):
+                current = current.get(part)
+            elif isinstance(current, np.ndarray) and current.dtype == object:
+                # Object array (cell/struct) — try indexing
+                if part.isdigit():
+                    idx = int(part)
+                    flat = current.flatten()
+                    if 0 <= idx < len(flat):
+                        current = flat[idx]
+                    else:
+                        return None
+                else:
+                    # Struct field access on object array
+                    found = None
+                    for el in current.flatten():
+                        if isinstance(el, dict) and part in el:
+                            found = el[part]
+                            break
+                    current = found
+            else:
+                return None
+
+            if current is None:
+                return None
+
+        # If a cell index was specified (e.g. .{1}), extract that element.
+        if cell_index is not None and isinstance(current, (list, np.ndarray)):
+            idx = cell_index - 1  # 1-based to 0-based
+            if isinstance(current, np.ndarray) and current.dtype == object:
+                flat = current.flatten()
+                if 0 <= idx < len(flat):
+                    current = flat[idx]
+            elif isinstance(current, list):
+                if 0 <= idx < len(current):
+                    current = current[idx]
+
+        if isinstance(current, np.ndarray):
+            return current
         return None
 
     def _find_nested(self, obj, name: str) -> Any:
