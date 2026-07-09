@@ -3619,7 +3619,7 @@ function handleSliceLoaded(message) {
     } else {
         isPrefetching = false;
         var loadingEl2 = document.getElementById('sliceLoadingIndicator');
-        if (loadingEl2) loadingEl2.textContent = 'Error loading slice: ' + escapeHtml(message.error || 'Unknown error');
+        if (loadingEl2) loadingEl2.textContent = 'Error loading slice: ' + escapeHtml(typeof message.error === 'object' ? JSON.stringify(message.error) : (message.error || 'Unknown error'));
     }
 }
 

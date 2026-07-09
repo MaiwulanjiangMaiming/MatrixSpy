@@ -152,21 +152,15 @@ class HighPerfMatParser:
             value = None
 
             if version == 'v7.3':
-                try:
-                    import mat73
-                    data = mat73.loadmat(file_path, only_include=variable_name, use_attrdict=True)
-                    value = data.get(variable_name)
-                except ImportError:
-                    with h5py.File(file_path, 'r') as f:
-                        if variable_name not in f:
-                            raise ValueError(f"Variable '{variable_name}' not found")
-                        ds = f[variable_name]
-                        if not isinstance(ds, h5py.Dataset):
-                            raise ValueError(f"Variable '{variable_name}' is not a dataset")
-                        slices = [slice(None)] * ds.ndim
-                        slices[axis] = index
-                        value = ds[tuple(slices)]
+                # For v7.3 files, variables can be nested inside HDF5 groups
+                # (e.g. scalar_K1/lrImages). The webview sends the leaf
+                # variable name only (e.g. 'lrImages'), so we need to find
+                # the full HDF5 path by searching recursively.
+                value = self._load_v73_variable(file_path, variable_name)
             else:
+                # For v5 files, loadmat with variable_names loads top-level
+                # vars only. Nested struct fields aren't directly loadable;
+                # fall through to the full-load path.
                 data = scipy.io.loadmat(file_path, variable_names=[variable_name],
                                        simplify_cells=True, struct_as_record=False,
                                        squeeze_me=True)
@@ -195,21 +189,34 @@ class HighPerfMatParser:
             if slice_data.ndim < 2:
                 slice_data = slice_data.reshape(slice_data.shape[0], -1)
 
-            raw_bytes = np.ascontiguousarray(slice_data, dtype=np.float32).tobytes()
+            # For complex slices, send the magnitude for visualization
+            # and include the raw complex data statistics.
+            is_complex_slice = np.iscomplexobj(slice_data)
+            if is_complex_slice:
+                vis_data = np.abs(slice_data)
+            else:
+                vis_data = slice_data
+
+            raw_bytes = np.ascontiguousarray(vis_data, dtype=np.float32).tobytes()
             encoded = base64.b64encode(raw_bytes).decode('ascii')
+
+            result_data: Dict[str, Any] = {
+                '_type': 'slice',
+                'shape': list(slice_data.shape),
+                'dtype': 'complex128' if is_complex_slice else str(vis_data.dtype),
+                'axis': axis,
+                'index': index,
+                'encoded_data': encoded,
+                'statistics': self._get_stats(slice_data)
+            }
+            if is_complex_slice:
+                result_data['complex'] = True
+                result_data['note'] = 'Magnitude displayed; imaginary part preserved in statistics'
 
             return {
                 'success': True,
                 'variable_name': variable_name,
-                'data': {
-                    '_type': 'slice',
-                    'shape': list(slice_data.shape),
-                    'dtype': 'float32',
-                    'axis': axis,
-                    'index': index,
-                    'encoded_data': encoded,
-                    'statistics': self._get_stats(slice_data)
-                }
+                'data': result_data
             }
         except MatParseError as e:
             return {
@@ -406,7 +413,20 @@ class HighPerfMatParser:
             'size': int(item.size)
         }
 
-        if np.iscomplexobj(item):
+        # Read the data early so we can convert compound complex dtypes.
+        data = np.array(item)
+
+        # HDF5 stores complex numbers as compound dtype
+        # [('real', '<f8'), ('imag', '<f8')]. Convert to complex128
+        # so the rest of the pipeline handles them correctly.
+        if data.dtype.names and set(data.dtype.names) == {'real', 'imag'}:
+            real_part = data['real']
+            imag_part = data['imag']
+            data = real_part + 1j * imag_part
+            result['dtype'] = 'complex128'
+            result['complex'] = True
+
+        if np.iscomplexobj(data):
             result['complex'] = True
 
         if item.size > self.MAX_ARRAY_ELEMENTS:
@@ -415,12 +435,18 @@ class HighPerfMatParser:
             result['statistics'] = None
             return result
 
-        if item.size > self.max_preview_size:
-            result['data'] = None
-            result['statistics'] = self._get_hdf5_stats(item)
+        # Apply complex-specific preview threshold
+        is_complex = np.iscomplexobj(data)
+        if is_complex:
+            preview_limit = min(self.max_preview_size, 10000)
         else:
-            data = np.array(item)
-            if np.iscomplexobj(data):
+            preview_limit = self.max_preview_size
+
+        if item.size > preview_limit:
+            result['data'] = None
+            result['statistics'] = self._get_stats(data)
+        else:
+            if is_complex:
                 result['complex'] = True
                 result['data'] = self._convert_complex_array(data)
             else:
@@ -518,6 +544,12 @@ class HighPerfMatParser:
             return str(value)
 
     def _process_array(self, arr: np.ndarray, force_load: bool = False) -> Dict[str, Any]:
+        # 0D arrays (scalars after squeeze_me=True) e.g. shape=() from
+        # MATLAB 1x1 matrices. Normalize to shape=[1] so the webview can
+        # render them properly (shape=[] causes display issues).
+        if arr.ndim == 0:
+            arr = arr.reshape(1)
+
         # MATLAB cell arrays arrive as object-dtype ndarrays. They cannot be
         # treated as numeric arrays (arr.tolist() would yield nested Python
         # objects, not numbers), so we serialize them as a dedicated 'cell'
@@ -1285,6 +1317,109 @@ class HighPerfMatParser:
                 return float('-inf')
             return data
         return data
+
+    def _load_v73_variable(self, file_path: str, variable_name: str) -> Optional[np.ndarray]:
+        """Load a variable from a v7.3 (HDF5) MAT file by leaf name.
+
+        Variables in v7.3 files are often nested inside HDF5 groups
+        (e.g. ``scalar_K1/lrImages``). The webview only sends the leaf
+        name (``lrImages``), so we search the full HDF5 tree for a
+        dataset whose path ends with ``/variable_name``. If multiple
+        matches exist, the first one found is returned.
+        """
+        import h5py
+        # Step 1: try mat73 with just the leaf name (handles simple cases).
+        try:
+            import mat73
+            data = mat73.loadmat(file_path, only_include=variable_name, use_attrdict=True)
+            value = data.get(variable_name)
+            if value is not None:
+                return self._hdf5_to_ndarray(value)
+        except Exception:
+            pass
+
+        # Step 2: search h5py tree for matching leaf name.
+        with h5py.File(file_path, 'r') as f:
+            matches: list = []
+            def _visitor(name, obj):
+                # Match leaf name: 'scalar_K1/lrImages' matches 'lrImages'
+                if name.split('/')[-1] == variable_name and isinstance(obj, h5py.Dataset):
+                    # Prefer non-object datasets (actual data) over object
+                    # references (cell-array wrappers that require mat73 to
+                    # resolve). Object-dtype datasets have shape (1,1) and
+                    # contain HDF5 references, not actual array data.
+                    if obj.dtype != object:
+                        matches.insert(0, obj)  # prioritize non-object
+                    else:
+                        matches.append(obj)
+            f.visititems(_visitor)
+
+            if not matches:
+                return None
+
+            ds = matches[0]
+            # If the first match is an object-dtype dataset (an HDF5
+            # reference wrapping a cell array), fall back to mat73 which
+            # can resolve references.
+            if ds.dtype == object:
+                return self._load_v73_via_mat73(file_path, variable_name)
+
+            return self._read_hdf5_dataset(ds)
+
+    def _load_v73_via_mat73(self, file_path: str, variable_name: str) -> Optional[np.ndarray]:
+        """Load a variable via mat73 by searching all top-level structs.
+
+        For HDF5 object-dtype datasets (cell-array wrappers), mat73 can
+        resolve the internal references. We load each top-level group and
+        search its children for the target leaf name.
+        """
+        import mat73
+        # Load everything and search for the leaf name in nested structs.
+        full = mat73.loadmat(file_path, use_attrdict=True)
+        result = self._find_nested(full, variable_name)
+        if isinstance(result, np.ndarray):
+            return result
+        return None
+
+    def _find_nested(self, obj, name: str) -> Any:
+        """Recursively search a mat73-loaded structure for a leaf name."""
+        if isinstance(obj, np.ndarray) and obj.dtype == object:
+            # Cell array or struct — check elements
+            for el in obj.flatten():
+                found = self._find_nested(el, name)
+                if found is not None:
+                    return found
+        elif isinstance(obj, dict):
+            if name in obj:
+                val = obj[name]
+                if isinstance(val, np.ndarray):
+                    return val
+            for k, v in obj.items():
+                found = self._find_nested(v, name)
+                if found is not None:
+                    return found
+        elif isinstance(obj, list):
+            for item in obj[:20]:  # limit depth
+                found = self._find_nested(item, name)
+                if found is not None:
+                    return found
+        return None
+
+    def _read_hdf5_dataset(self, ds) -> np.ndarray:
+        """Read an HDF5 dataset, handling compound complex dtypes."""
+        data = ds[()]
+        # Compound dtype for complex: [('real', '<f8'), ('imag', '<f8')]
+        if data.dtype.names and set(data.dtype.names) == {'real', 'imag'}:
+            real = data['real']
+            imag = data['imag']
+            return real + 1j * imag
+        return np.asarray(data)
+
+    def _hdf5_to_ndarray(self, value) -> Optional[np.ndarray]:
+        """Ensure a mat73-loaded value is a proper ndarray."""
+        if isinstance(value, np.ndarray):
+            return value
+        return None
 
     def _detect_version(self, file_path: str) -> str:
         with open(file_path, 'rb') as f:

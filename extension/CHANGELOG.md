@@ -8,6 +8,16 @@ All notable changes to MatrixSpy will be documented in this file.
 - **New features**: y + 1, z = 0 (e.g., 1.2.1 → 1.3.0)
 - **Major updates**: x + 1, y = z = 0 (e.g., 1.x.x → 2.0.0)
 
+## [1.5.13] - 2026-07-09
+
+### Fixed
+
+- **v7.3 nested variable slice loading** — Variables nested inside HDF5 groups (e.g. `scalar_K1/lrImages` in MRF pipeline results) could not be loaded as slices because `load_slice` only searched top-level keys, not the full HDF5 path tree. Added `_load_v73_variable` which searches the entire h5py tree for leaf-name matches (prioritizing non-object datasets over cell-array references), with a mat73 fallback for object-dtype datasets via `_load_v73_via_mat73` / `_find_nested`. Slice loading now works for any variable regardless of nesting depth.
+- **0D scalar arrays** — MATLAB 1×1 matrices loaded by `scipy.io.loadmat(squeeze_me=True)` become 0D ndarrays (`shape=()`, `size=1`, data is bare float). The webview's `formatType` rendered these with empty shape strings. Now `_process_array` normalizes 0D arrays to `shape=[1]` before serialization.
+- **HDF5 compound dtype complex** — v7.3 files store complex numbers in HDF5 as compound dtype `[('real', '<f8'), ('imag', '<f8')]` rather than native complex128. `_process_hdf5_dataset` now detects this pattern and converts to `complex128` early, so the downstream pipeline handles them as regular complex arrays (correct dtype, complex preview threshold, proper JSON serialization). Previously they were serialized as raw compound objects, producing garbled data or errors.
+- **Complex slice visualization** — `load_slice` previously cast complex slices to float32 (`np.ascontiguousarray(slice_data, dtype=np.float32)`) which triggered `ComplexWarning` and discarded the imaginary part entirely. Complex slices now send the magnitude (`np.abs`) as the visualized data while preserving the original complex statistics; the webview receives `dtype: 'complex128'` + `complex: true` + `note` field.
+- **Slice error display** — When `load_slice` fails, the error response was an object (`{success:false, error:"...", code:"..."}`) but the webview called `toString()` on it, showing `"Error loading slice: [object Object]"`. Now checks `typeof message.error === 'object'` and JSON-stringifies it.
+
 ## [1.5.12] - 2026-07-09
 
 ### Added
