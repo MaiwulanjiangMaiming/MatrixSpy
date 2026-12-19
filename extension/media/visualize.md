@@ -1,55 +1,7 @@
-# Visualize Data
+# Inspect a plane
 
-MatrixSpy automatically selects the best visualization for your data type.
+Choose row and column dimensions. Set all other coordinates with the numbered controls. Coordinates start at 1. Use the arrow keys to change frames and Space for playback.
 
-## Visualization Types
+Use **T** to switch to the table and **I** to display an image. Click a value to inspect it, select a rectangular ROI or draw a line profile.
 
-### 1D Arrays (Vectors)
-- **Line Plot**: Shows the data as a connected line graph
-- **Table View**: Displays all values in a scrollable table
-
-### 2D Matrices
-- **Heatmap**: Color-coded visualization of matrix values
-- **Table View**: Interactive table with cell highlighting
-- **Image View**: For image data (uint8, RGB)
-
-### 3D Tensors
-- **Slice Viewer**: Navigate through 3D data slice by slice
-- **Controls**: 
-  - Use the slider to change the active slice
-  - Choose the slicing axis (X, Y, or Z)
-  - Auto-play through slices
-
-### Complex Numbers
-- **Magnitude**: Absolute value visualization
-- **Phase**: Phase angle visualization
-- **Real/Imaginary**: Separate real and imaginary parts
-
-## View Modes
-
-Switch between views using the tabs at the top of the editor:
-
-| Tab | Description |
-|-----|-------------|
-| **Image** | Graphical visualization |
-| **Table** | Raw data in table format |
-
-## Interactive Features
-
-- **Zoom**: Scroll to zoom in/out (in image view)
-- **Pan**: Click and drag to pan (in image view)
-- **Hover**: See exact values when hovering over cells
-- **Statistics**: View min, max, mean, std in the info panel
-
-## Color Maps
-
-For heatmaps, you can choose different color maps:
-- Viridis (default)
-- Jet
-- Grayscale
-- Hot
-- Cool
-
----
-
-**Tip**: For large 3D datasets, use the slice viewer for efficient navigation without loading all data at once.
+Complex views include magnitude, phase, real and imaginary components. Centered FFT and inverse FFT use the whole selected plane. Use **Compare Files** to inspect corresponding positions in two files.

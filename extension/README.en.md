@@ -19,151 +19,53 @@
 
 ---
 
-A powerful VS Code extension for exploring, visualizing, and exporting MATLAB `.mat` files. Supports all MAT versions (v4–v7.3), interactive tensor visualization with zoom controls, and export to CSV/JSON/NumPy/PNG.
+MatrixSpy 2.0 opens MATLAB files in VS Code. It reads v4, Level-5 files including v6 and v7, and MATLAB v7.3. MATLAB is optional.
+
+## Start here
+
+1. In a trusted workspace, run **MatrixSpy → Test Python Environment**. Use VS Code 1.85+ and Python 3.10+ with NumPy, SciPy and h5py. Excel requires openpyxl. Python 3.11 and 3.13 have been tested.
+2. Select a Python executable with `matrixspy.pythonPath` or choose a dedicated environment in the setup wizard. The wizard verifies the selected interpreter after installation and saves it in workspace settings, or user settings when there is no workspace.
+3. Open a MAT file from Explorer or press `Ctrl+Alt+M`. On macOS use `Cmd` in place of `Ctrl` throughout.
+
+## Inspect a variable
+
+Search by name or `type:complex`. Expand structs and cells. Cell indices follow MATLAB column-major order. Pick two axes and set the remaining coordinates using 1-based indices. Use arrow keys for frames, Space to play, T for the table, I for the image, +/− to zoom, 0 to fit and C to cycle palettes.
+
+Choose magnitude, phase, real or imaginary components. Inspect native values, draw a rectangular ROI or line profile, adjust the display range, or apply centered FFT/IFFT. Transforms operate on the full plane and allow up to 4,194,304 samples. Phase near zero magnitude can be unstable.
+
+Large arrays open as sampled previews. Inspect an original-resolution region for exact values. Table queries include `>=1`, `<=1` and `== NaN`. Check the scope and sample count next to statistics. Whole-variable scans count nonfinite values in blocks.
+
+## Compare
+
+Press `Ctrl+Alt+D` and select a second file. A is the reference. Shape and type differences are reported directly. Compatible numeric arrays share axes, zoom, intensity limits and cursor position. Navigate to a maximum difference or nonfinite mismatch. Choose absolute, relative or thresholded differences. An element exceeds tolerance when `|B − A| > atol + rtol × |A|`. Both tolerances default to zero. Matching NaNs are equal by default. Complex distances use both original components. Relative error is undefined for a nonzero difference at a zero reference.
+
+## Edit safely
+
+Use the VS Code Variables view to rename, add or delete top-level variables. Undo, redo, Save As, Revert File and backup recovery are supported. Editing individual array elements is outside the scope of this editor.
+
+The first edit creates a private snapshot. Writes use a temporary file in the destination directory and check the result before replacement. Allow disk space for both copies. If the original changed, save your edits to a different file or refresh with `Ctrl+Alt+R` to discard changes. Keep separate backups of important files.
+
+Level-4 additions must be numeric and the workspace cannot be emptied. Unsafe rewrites of big-endian records, subsystems, ambiguous names, symbolic link targets and deletions that would break HDF5 references are rejected. Use MATLAB for specialized objects.
+
+## Export or reproduce
+
+Save changes first. Use **Export Data** (`Ctrl+Alt+E`). Select original values or a plane with its axes, coordinates, region and transform. Numeric exports preserve complex components. PNG uses the display settings.
+
+| Format | Scope |
+| --- | --- |
+| NPY and HDF5 | Numeric arrays with native type and logical shape |
+| CSV and XLSX | One table or plane. Precision-sensitive values are text in XLSX. Oversized sheets are rejected. |
+| JSON | Full values or metadata only. Integers beyond the safe JS range are decimal strings. |
+| PNG | Rendered plane with component, palette and intensity limits. Up to 16,777,216 pixels. |
+
+**Generate Python or MATLAB Code** recreates the current view. Python plots use Matplotlib. Generated scripts may load the top-level variable before selecting a plane. For larger data use the extension's on-demand reader and block exports.
+
+## Settings
+
+`matrixspy.maxFileSizeMB` defaults to 100 MiB and accepts 1–4096. The older `maxDataSize` setting remains a fallback. This is a file size limit. Compressed Level-5 variables can require substantially more memory. v7.3 numeric datasets support direct hyperslab reads.
+
+`matrixspy.customColormaps` accepts RGB control points such as `{"myMap":[[0,0,0,0],[1,255,255,255]]}`. Recent file names are stored in local VS Code state. MatrixSpy sends no usage telemetry.
+
+[Report issues](https://github.com/MaiwulanjiangMaiming/MatrixSpy/issues) · [MIT license](https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/LICENSE)
 
 > 💡 I'm a solo developer building this out of passion in my spare time. If MatrixSpy helps your workflow, a ⭐ star on GitHub would mean a lot — it keeps the project going. Thank you!
-
-## Features
-
-- **All MAT file versions**: v4, v5, v6, v7, v7.3 (HDF5)
-- **Interactive tensor visualization**:
-  - 1D arrays with sparkline previews
-  - 2D matrices as heatmaps or tables
-  - 3D/4D+ tensors with slice viewer and zoom controls
-  - Complex numbers: Magnitude / Phase / Real / Imag
-- **9 Colormaps**: Grayscale, Viridis, Inferno, Plasma, Hot, Jet, Turbo, Coolwarm, RdBu (+ custom colormaps via settings)
-- **Keyboard shortcuts**: Arrow keys for slices, +/- for zoom, T/I for view mode, C for colormap
-- **Image enhancement**: Window/Level contrast, rotate, flip horizontal/vertical
-- **Variable search & filter**: Search box in sidebar with type: prefix filtering
-- **Status bar**: Shows file name, variable count, active variable shape/dtype/memory
-- **Zoom controls** for image mode: +/- buttons, 1:1 reset, adaptive sizing
-- **Zoom persistence**: zoom level kept when switching slices/axis/view mode
-- **Tree view** for variable navigation with expandable structs
-- **Lazy loading** for large 3D tensors and HDF5 datasets
-- **Export**: CSV, JSON, NumPy NPY, PNG Image, HDF5
-- **Setup wizard** with automatic dependency detection
-
-## Prerequisites
-
-**Python 3.8+** with:
-
-```bash
-pip install scipy numpy h5py mat73
-```
-
-The extension checks dependencies on first launch and guides you through installation.
-
-## Usage
-
-### Opening MAT Files
-
-1. **Double-click** a `.mat` file in Explorer
-2. **Right-click** a `.mat` file → "Open MAT File"
-3. Command Palette (`Cmd+Shift+P`) → "MatrixSpy: Open MAT File"
-
-### Navigation
-
-- **Sidebar**: Browse all variables, expand structs, click to view
-- **Search box**: Filter variables by name or type (e.g., `type:struct`)
-- **Tree items**: Expand/collapse nested structures
-
-### Visualization
-
-| Data Type | Visualization |
-|-----------|---------------|
-| Scalar | Large number display |
-| 1D array | Grid with sparkline in sidebar |
-| 2D matrix | Heatmap (Image) or table (Table) |
-| 3D+ tensor | Slice viewer with axis/slice controls |
-| Complex | Magnitude / Phase / Real / Imag modes |
-| Struct | Expandable field tree |
-
-### Image Mode Controls
-
-When viewing tensors in Image mode:
-
-- **+ / -**: Zoom in/out (1.5x per click)
-- **1:1**: Reset to adaptive size
-- **Window/Level**: Adjust contrast range with sliders
-- **Rotate**: ↺ / ↻ buttons (90° increments)
-- **Flip**: ⇄ horizontal / ⇅ vertical
-- **Zoom persistence**: zoom level is kept when switching slices
-- **Adaptive sizing**: small tensors auto-upscaled, large tensors fit container
-
-### Keyboard Shortcuts
-
-| Key | Action |
-|-----|--------|
-| `←` / `[` | Previous slice |
-| `→` / `]` | Next slice |
-| `+` / `=` | Zoom in |
-| `-` / `_` | Zoom out |
-| `0` | Reset zoom |
-| `T` | Toggle Image/Table view |
-| `I` | Switch to Image view |
-| `C` | Next colormap |
-| `Shift+C` | Previous colormap |
-
-### Export
-
-- Command Palette → "MatrixSpy: Export to CSV" / "Export to JSON" / "Export to NumPy" / "Export to PNG" / "Export to HDF5"
-
-## Configuration
-
-```json
-{
-  "matrixspy.pythonPath": "python3",
-  "matrixspy.maxFileSizeMB": 100
-}
-```
-
-## Changelog
-
-See [CHANGELOG.md](CHANGELOG.md) for full version history.
-
-### v1.5.5 Highlights (2026-06-22)
-
-- **Security hardening**: CSP nonce for webviews, shell argument injection prevention
-- **Keybinding fix**: Changed from `Cmd/Ctrl+Shift+E/D/R/M` to `Cmd/Ctrl+Alt+E/D/R/M` to avoid VS Code conflicts
-- **New `maxFileSizeMB` setting**: Range 1–4096 MB (replaces deprecated `maxDataSize`)
-- **Webview Export button**: 📤 button in toolbar for quick export
-- **Setup Wizard auto-test**: Environment auto-tested after dependency installation
-- **Multi-tab fix**: Each open MAT file now has its own message listener
-
-### v1.5.0 Highlights (2026-06-03)
-
-- **MAT file diff/compare**: Compare variables between two .mat files
-- **i18n**: Chinese language support
-
-### v1.4.0 Highlights (2026-06-02)
-
-- **1D line chart view**: Line chart visualization for 1D arrays
-- **Table virtual scrolling**: Smooth scrolling for large data tables
-- **Breadcrumb navigation**: Struct field path navigation
-
-### v1.3.0 Highlights (2026-05-24)
-
-- **9 Colormaps**: Hot, Jet, Turbo, Coolwarm, RdBu added
-- **Keyboard shortcuts** for all common operations
-- **Status bar** showing active file and variable info
-- **Variable search & filter** in sidebar
-- **Image enhancement**: Window/Level, rotate, flip
-- **New exports**: NumPy NPY and PNG image formats
-
-### v1.2.0 Highlights (2026-05-15)
-
-- **Persistent Python Daemon**: ~25x faster slice loading
-- **Security**: CSP nonce, Python injection prevention
-- **Enhanced statistics**: percentiles, NaN/Inf, sparsity, memory
-
-## License
-
-MIT License
-
-## Contact
-
-For feature requests or bug reports: [GitHub Issues](https://github.com/MaiwulanjiangMaiming/MatrixSpy/issues)
-
----
-
-**Enjoy viewing your MAT files!**

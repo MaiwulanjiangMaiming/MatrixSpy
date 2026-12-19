@@ -8,6 +8,16 @@ All notable changes to MatrixSpy will be documented in this file.
 - **New features**: y + 1, z = 0 (e.g., 1.2.1 → 1.3.0)
 - **Major updates**: x + 1, y = z = 0 (e.g., 1.x.x → 2.0.0)
 
+## [2.0.0] - 2026-12-18
+
+- Save top-level MAT edits from a verified original snapshot. Detect external changes, validate staged data and restore backups.
+- Preserve MATLAB axes, native types, vector orientation, sparse counts and nonfinite values. Read v7.3 planes on demand.
+- Add arbitrary display axes, playback, native table values, centered transforms, ROI measurements and line profiles.
+- Compare linked planes with tolerance controls, complex distances and navigation to maximum or nonfinite differences.
+- Export original values or selected planes in six formats. Generate Python and MATLAB examples.
+- Use Python 3.10+ with NumPy, SciPy and h5py. Excel also needs openpyxl. Remove the runtime dependency on mat73, telemetry and vscode-nls.
+- Test the VSIX in an isolated extension host. Open VSX publication now requires an explicit matching version tag.
+
 ## [1.5.15] - 2026-08-26
 
 ### Changed

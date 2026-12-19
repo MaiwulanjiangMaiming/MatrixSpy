@@ -46,11 +46,27 @@ MatrixSpy/
 │   ├── python/             # Python 后端解析器
 │   ├── media/              # 教程文档
 │   ├── resources/          # 图标资源
-│   ├── webview-dist/       # 打包后的 webview
 │   ├── package.json
 │   └── CHANGELOG.md
+├── tests/                  # 单元测试、原生 MAT、宿主及界面验证
 └── README.md               # 本文件
 ```
+
+## 2.0 本地验证
+
+在项目根目录使用 Python 3.11 或 3.13 和 Node.js 22。测试样本为合成数据。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r extension/python/requirements.txt -r tests/requirements-ci.txt
+python -m pytest tests
+(cd extension && npm ci && npm run compile && npm run lint && npm test -- --runInBand && npm run package)
+node tests/native/verify_bridge.cjs tests/native/fixtures "$(command -v python)"
+python tests/roundtrip/verify.py
+```
+
+[原生 MATLAB 样本](tests/native/README.md) · [写入、导出和脚本](tests/roundtrip/README.md) · [界面检查](tests/webview/README.md)
 
 ## 快速链接
 

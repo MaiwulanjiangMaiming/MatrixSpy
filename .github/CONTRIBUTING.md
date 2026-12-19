@@ -4,46 +4,21 @@ Thank you for your interest in contributing to MatrixSpy! This guide will help y
 
 ## Development Environment
 
-### Prerequisites
-
-- Node.js >= 18.x
-- Python >= 3.8
-- VS Code
-
-### Setup
-
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/MaiwulanjiangMaiming/MatrixSpy.git
-   cd MatrixSpy
-   ```
-
-2. Install dependencies:
-   ```bash
-   cd extension
-   npm install
-   pip install scipy numpy h5py mat73
-   ```
-
-3. Press `F5` in VS Code to launch the Extension Development Host for debugging.
-
-### Build
+Use Node.js 22, Python 3.11 or 3.13, and VS Code 1.85 or later. Start in the project root.
 
 ```bash
-npm run compile
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r extension/python/requirements.txt -r tests/requirements-ci.txt
+python -m pytest tests
+ruff check extension/python
+mypy --ignore-missing-imports --check-untyped-defs extension/python/high_perf_parser.py
+(cd extension && npm ci && npm run compile && npm run lint && npm test -- --runInBand && npm run package)
+node tests/native/verify_bridge.cjs tests/native/fixtures "$(command -v python)"
+python tests/roundtrip/verify.py
 ```
 
-### Test
-
-```bash
-npm test
-```
-
-### Package
-
-```bash
-npx vsce package
-```
+Run the [webview checks](../tests/webview/README.md) after UI changes. See the [round-trip instructions](../tests/roundtrip/README.md) for optional MATLAB verification. Launch the extension development host from VS Code to debug. On Linux CI, the VSIX is also tested in a separate VS Code profile under Xvfb.
 
 ## Commit Convention
 
