@@ -21,6 +21,9 @@ class DaemonProcess:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            # select() only sees the OS pipe. Keep readline() from buffering
+            # the final reply while it consumes a preceding progress line.
+            bufsize=0,
             env={**os.environ, "PYTHONUNBUFFERED": "1"},
         )
         return self
