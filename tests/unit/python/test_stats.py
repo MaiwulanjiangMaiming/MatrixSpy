@@ -13,6 +13,25 @@ def parser():
     return HighPerfMatParser()
 
 
+@pytest.mark.parametrize("peak", [1e300, 1e-300, np.finfo(np.float64).max])
+def test_extreme_finite_std(parser, peak):
+    data = np.array([-peak, 0, peak, np.nan, np.inf])
+    before = data.copy()
+    stats = parser._get_stats(data)
+    assert stats["std"] / peak == pytest.approx(np.sqrt(2 / 3))
+    assert stats["mean"] == 0
+    assert stats["nan_count"] == stats["inf_count"] == 1
+    assert stats["percentiles"]["p50"] == 0
+    np.testing.assert_array_equal(data, before)
+
+
+def test_mixed_exponents_statistics(parser):
+    stats = parser._get_stats(np.array([1e100, 1e200, 1e300]))
+    assert stats["std"] == pytest.approx(4.714045207910317e299)
+    assert stats["min"] == 1e100
+    assert stats["percentiles"]["p50"] == 1e200
+
+
 def test_sparsity_all_nonzero(parser):
     """Array with no zeros should have sparsity 0.0."""
     arr = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)

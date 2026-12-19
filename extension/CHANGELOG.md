@@ -10,6 +10,7 @@ All notable changes to MatrixSpy will be documented in this file.
 
 ## [2.0.0] - 2026-12-18
 
+- Rescale extreme finite values when computing standard deviation in the viewer, selected regions and Python statistics.
 - 2026-12-19 rebuild: restore the 1.5.13 welcome screen, variable tree, preview cards, grid, image toolbar, settings drawer and comparison overview. Keep the 2.0 data and save paths. Expand Analysis for additional plane tools.
 
 - Save top-level MAT edits from a verified original snapshot. Detect external changes, validate staged data and restore backups.

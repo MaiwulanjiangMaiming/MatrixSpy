@@ -394,6 +394,20 @@ describe('Numerical displays', () => {
         expect(tools.condition('123xxx')).toBeNull();
         expect(tools.condition('')).toBeNull();
     });
+    test('classic cards keep a finite standard deviation across 200 orders of magnitude', () => {
+        const p = page();
+        p.load({ very_large: array([3], [1e100, 1e200, 1e300]) });
+        const card = p.doc.querySelector<HTMLElement>('#stats .stat-item:last-child .stat-value')!;
+        expect(card.textContent).toBe('4.7140e+299');
+        expect(Number(card.title) / 1e300).toBeCloseTo(Math.SQRT2 / 3, 14);
+        expect(p.errors).toEqual([]);
+    });
+    test.each([1e300, 1e-300, Number.MAX_VALUE])('rescaled ROI statistics at %s', peak => {
+        const values = Float64Array.of(42, -peak, 0, 42, peak, Infinity);
+        const stats = tools.stats(values, 3, { r: 0, c: 1 }, { r: 1, c: 2 });
+        expect(stats.std / peak).toBeCloseTo(Math.sqrt(2 / 3), 14);
+        expect(stats).toMatchObject({ min: -peak, max: peak, count: 3, inf: 1, mean: 0 });
+    });
     test('ROI counts finite samples and line profiles preserve endpoints', () => {
         const v = new Float64Array([1, 2, 99, NaN, Infinity, 90]);
         expect(tools.stats(v, 3, { r: 1, c: 1 }, { r: 0, c: 0 })).toEqual({

@@ -62,15 +62,28 @@ def summarize(sample):
             return _wide_integers(data)
     if data.dtype.kind == "b":
         data = data.astype(np.uint8)
-    percentiles = np.percentile(data.astype(np.float64, copy=False), [5, 25, 50, 75, 95])
-    with np.errstate(over="ignore", invalid="ignore"):
-        return {
-            "min": finite_number(np.min(data)),
-            "max": finite_number(np.max(data)),
-            "mean": finite_number(np.mean(data, dtype=np.float64)),
-            "std": finite_number(np.std(data, dtype=np.float64)),
-            "percentiles": {f"p{k}": finite_number(p) for k, p in zip((5, 25, 50, 75, 95), percentiles)},
-        }
+    values = data.astype(np.float64, copy=False)
+    low, high = float(np.min(values)), float(np.max(values))
+    peak = max(abs(low), abs(high))
+    # Squaring a finite deviation can overflow or underflow. A power of two
+    # preserves the significand and keeps the source array untouched.
+    scale = 1.0
+    if peak > 1e140 or 0 < peak < 1e-135:
+        scale = math.ldexp(1.0, math.frexp(peak)[1] - 1)
+    scaled = values if scale == 1.0 else values / scale
+    ranks = [5, 25, 50, 75, 95]
+    # NumPy interpolates using the difference between adjacent ranks.
+    if math.isfinite(high - low):
+        percentiles = np.percentile(values, ranks)
+    else:
+        percentiles = np.percentile(values / 2, ranks) * 2
+    return {
+        "min": low,
+        "max": high,
+        "mean": finite_number(float(np.mean(scaled)) * scale),
+        "std": finite_number(float(np.std(scaled)) * scale),
+        "percentiles": {f"p{k}": finite_number(p) for k, p in zip(ranks, percentiles)},
+    }
 
 
 def stratified_indices(n, count):

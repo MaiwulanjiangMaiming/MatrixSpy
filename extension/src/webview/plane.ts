@@ -253,7 +253,7 @@ export function planeTools() {
         };
     }
 
-    function stats(values: Float64Array, cols: number, a?: Cell, b?: Cell): Statistics {
+    function stats(values: Float64Array, cols: number, a?: Cell, b?: Cell, scale = 1): Statistics {
         const r0 = a && b ? Math.min(a.r, b.r) : 0;
         const r1 = a && b ? Math.max(a.r, b.r) + 1 : values.length / cols;
         const c0 = a && b ? Math.min(a.c, b.c) : 0;
@@ -279,12 +279,22 @@ export function planeTools() {
                 count++;
                 min = Math.min(min, v);
                 max = Math.max(max, v);
-                const d = v - mean;
+                const scaled = v / scale;
+                const d = scaled - mean;
                 mean += d / count;
-                m2 += d * (v - mean);
+                m2 += d * (scaled - mean);
             }
         }
-        return { count, min, max, mean, std: Math.sqrt(Math.max(0, m2 / count)), nan, inf };
+        // Retry only if the sum of squares overflows or approaches underflow.
+        // Keep native extrema and the same ROI. No copy of the plane is needed.
+        if (scale === 1 && count && min !== max && (!Number.isFinite(m2) || m2 < 1e-280)) {
+            const peak = Math.max(Math.abs(min), Math.abs(max));
+            const factor = 2 ** Math.min(1023, Math.floor(Math.log2(peak)));
+            if (factor !== 1) {
+                return stats(values, cols, a, b, factor);
+            }
+        }
+        return { count, min, max, mean: mean * scale, std: Math.sqrt(Math.max(0, m2 / count)) * scale, nan, inf };
     }
 
     function line(a: Cell, b: Cell): Cell[] {
