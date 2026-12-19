@@ -1,9 +1,15 @@
 import numpy as np
 import scipy.io as sio
 import os
+import argparse
+import tempfile
 import h5py
 
-output_dir = '/Users/rock/Documents/PKU_projects/GRAFT-MRI/test_mat_files'
+parser = argparse.ArgumentParser(description="Generate MatrixSpy examples")
+parser.add_argument("output", nargs="?")
+output_dir = parser.parse_args().output or tempfile.mkdtemp(prefix="matrixspy-examples-")
+np.random.seed(42)
+print(output_dir)
 os.makedirs(output_dir, exist_ok=True)
 
 sio.savemat(os.path.join(output_dir, 'basic_test.mat'), {
