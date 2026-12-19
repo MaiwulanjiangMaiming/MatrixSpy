@@ -1,5 +1,7 @@
 export interface MatVariable {
     _type?: string;
+    original_shape?: number[];
+    matlab_class?: string;
     shape?: number[];
     dtype?: string;
     size?: number;
@@ -50,6 +52,8 @@ export interface ParserResult {
     error?: string;
     version?: string;
     file_path?: string;
+    fingerprint?: string;
+    metadata?: Record<string, MatVariable>;
 }
 
 export interface SliceResult {
@@ -61,8 +65,57 @@ export interface SliceResult {
         axis: number;
         index: number;
         encoded_data: string;
+        encoding?: string;
+        complex?: boolean;
+        stride?: number;
+        axes?: number[];
+        indices?: number[];
+        region?: number[];
         statistics: MatStatistics;
     };
     error?: string;
     variable_name?: string;
+}
+export type MatEdit =
+    | { op: 'rename'; oldName: string; newName: string }
+    | { op: 'delete'; name: string }
+    | { op: 'add'; name: string; value: unknown };
+
+export interface PlaneOptions {
+    axes?: number[];
+    indices?: number[];
+    transform?: 'none' | 'fft' | 'ifft';
+    region?: number[];
+    stride?: number;
+    precision?: 'native' | 'float32';
+}
+
+export interface ViewState extends PlaneOptions {
+    variableName: string;
+    mode?: 'magnitude' | 'phase' | 'real' | 'imag';
+    window?: number[];
+    logMode?: boolean;
+    colormap?: string;
+}
+
+export interface DocumentContext {
+    revision: number;
+    dirty: boolean;
+    fingerprint: string;
+    view?: ViewState;
+}
+
+export interface SaveRequest {
+    source_path: string;
+    fingerprint: string;
+    dest_fingerprint: string | null;
+    edits: MatEdit[];
+}
+export interface WriteResult {
+    success: boolean;
+    error?: string;
+    code?: string;
+    fingerprint?: string;
+    variable_count?: number;
+    [key: string]: unknown;
 }
