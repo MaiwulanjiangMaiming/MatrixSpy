@@ -3,90 +3,122 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  MPLBACKEND: Agg
+
 jobs:
-  python-lint:
+  python:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ['3.11']
+        python-version: ['3.11', '3.13']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install dependencies
-        run: pip install scipy numpy h5py mat73 ruff mypy pytest
-      - name: Ruff check
-        run: ruff check extension/python/
-      - name: Mypy check
-        run: mypy extension/python/high_perf_parser.py --ignore-missing-imports --no-error-summary 2>&1
+          cache: pip
+          cache-dependency-path: tests/requirements-ci.txt
+      - name: Install pinned Python runtime and test tools
+        run: python -m pip install -r extension/python/requirements.txt -r tests/requirements-ci.txt
+      - name: Check Python
+        run: |
+          ruff check extension/python/
+          mypy --ignore-missing-imports --check-untyped-defs extension/python/high_perf_parser.py
+      - name: Test parser, daemon, editing and exports
+        run: python -m pytest tests/ -v
 
-  python-test:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ['3.11']
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install dependencies
-        run: pip install scipy numpy h5py mat73 pytest
-      - name: Run pytest
-        run: pytest tests/ -v
-
-  typescript-compile:
+  typescript:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: extension
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Install dependencies
-        run: cd extension && npm ci
-      - name: Compile
-        run: cd extension && npm run compile
-      - name: Lint
-        run: cd extension && npm run lint
-      - name: Test
-        run: cd extension && npm test
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci
+      - run: npm run compile
+      - run: npm run lint
+      - run: npm test -- --runInBand
 
   package:
-    needs: [python-lint, python-test, typescript-compile]
+    needs: [python, typescript]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Install and package
-        run: cd extension && npm ci && npx vsce package --no-dependencies
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: tests/requirements-ci.txt
+      - name: Require the release tag to match the extension version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./extension/package.json').version")"
+      - name: Build VSIX with runtime dependencies
+        working-directory: extension
+        run: |
+          npm ci
+          npm run package
+      - name: Test the compiled bridge against native MATLAB files
+        run: |
+          python -m pip install -r extension/python/requirements.txt -r tests/requirements-ci.txt
+          node tests/native/verify_bridge.cjs tests/native/fixtures "$(command -v python)"
+          python tests/roundtrip/verify.py
+      - name: Install VS Code and a virtual display on the Linux runner
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://update.code.visualstudio.com/latest/linux-deb-x64/stable \
+            --output "$RUNNER_TEMP/code.deb"
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb xauth "$RUNNER_TEMP/code.deb"
+      - name: Activate the packaged extension in an isolated VS Code host
+        timeout-minutes: 5
+        run: |
+          packages=(extension/*.vsix)
+          test "${#packages[@]}" -eq 1
+          xvfb-run -a python tests/host/smoke.py extension/*.vsix
       - uses: actions/upload-artifact@v4
         with:
-          name: vsix
+          name: tested-vsix
           path: extension/*.vsix
+          if-no-files-found: error
 
   publish-open-vsx:
-    needs: [package]
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: vsix
+          name: tested-vsix
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Install ovsx
-        run: npm install -g ovsx
-      - name: Publish to Open VSX
-        run: ovsx publish *.vsix -p ${{ secrets.OPEN_VSX_TOKEN }}
-        continue-on-error: true
+      - name: Publish the tested VSIX to Open VSX
+        env:
+          OVSX_TOKEN: ${{ secrets.OPEN_VSX_TOKEN }}
+        run: |
+          test -n "$OVSX_TOKEN"
+          npx --yes ovsx@1.5.0 publish ./*.vsix -p "$OVSX_TOKEN"

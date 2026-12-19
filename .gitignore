@@ -12,3 +12,9 @@ test_files/
 test_output.json
 __pycache__/
 *.pyc
+coverage/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
