@@ -1,8 +1,8 @@
 {
   "name": "matrixspy",
   "displayName": "MatrixSpy",
-  "description": "A powerful VS Code extension for exploring, visualizing, and exporting MATLAB .mat files. Supports all versions (v4-v7.3), image mat data, interactive plotting, and export to CSV/JSON/NumPy. Right-click any .mat file to open!",
-  "version": "1.5.15",
+  "description": "Explore MATLAB files, inspect multidimensional and complex arrays, compare data, edit variables and export original values.",
+  "version": "2.0.0",
   "publisher": "maiwulanjiangmaiming",
   "repository": {
     "type": "git",
@@ -33,7 +33,8 @@
     "Visualization"
   ],
   "activationEvents": [
-    "onStartupFinished"
+    "onCustomEditor:matrixspy.matFile",
+    "onView:matrixspyVariables"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -237,12 +238,12 @@
         },
         {
           "command": "matrixspy.renameVariable",
-          "when": "view == matrixspyVariables && matrixspy:hasActiveFile",
+          "when": "view == matrixspyVariables && matrixspy:hasActiveFile && viewItem == matVariable",
           "group": "9_edit@1"
         },
         {
           "command": "matrixspy.deleteVariable",
-          "when": "view == matrixspyVariables && matrixspy:hasActiveFile",
+          "when": "view == matrixspyVariables && matrixspy:hasActiveFile && viewItem == matVariable",
           "group": "9_edit@2"
         }
       ]
@@ -315,11 +316,6 @@
           "type": "object",
           "default": {},
           "description": "%configuration.matrixspy.customColormaps.description%"
-        },
-        "matrixspy.enableTelemetry": {
-          "type": "boolean",
-          "default": false,
-          "description": "%configuration.matrixspy.enableTelemetry.description%"
         }
       }
     },
@@ -332,7 +328,7 @@
           {
             "id": "install",
             "title": "Install Python Dependencies",
-            "description": "MatrixSpy requires Python 3.8+ with scipy, numpy, h5py, and mat73 packages.\n[Install Dependencies](command:matrixspy.installDeps)",
+            "description": "MatrixSpy requires Python 3.10+ with scipy, numpy and h5py. Excel export requires openpyxl.\n[Install Dependencies](command:matrixspy.installDeps)",
             "media": {
               "markdown": "media/install.md"
             }
@@ -391,6 +387,7 @@
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",
+    "@types/jsdom": "^21.1.7",
     "@types/node": "20.10.0",
     "@types/vscode": "1.85.0",
     "@typescript-eslint/eslint-plugin": "6.13.0",
@@ -398,12 +395,16 @@
     "@vscode/vsce": "^2.22.0",
     "eslint": "8.54.0",
     "jest": "^30.4.2",
+    "jsdom": "^26.1.0",
     "ts-jest": "^29.4.11",
     "typescript": "5.3.2"
   },
-  "dependencies": {
-    "@vscode/extension-telemetry": "^1.5.2",
-    "vscode-nls": "^5.2.0",
-    "vscode-nls-dev": "^4.0.4"
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
   }
 }

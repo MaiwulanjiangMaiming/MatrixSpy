@@ -11,12 +11,12 @@ export const ERROR_CODES = {
     SLICE_ERROR: 'SLICE_ERROR'
 } as const;
 
-export type ErrorCode = typeof ERROR_CODES[keyof typeof ERROR_CODES];
+export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
 
-export interface AppError {
+export interface AppError extends Error {
     message: string;
     code: ErrorCode;
-    details?: any;
+    details?: unknown;
     retryable: boolean;
     timestamp: number;
 }
@@ -24,16 +24,15 @@ export interface AppError {
 export function createError(
     message: string,
     code: ErrorCode = ERROR_CODES.UNKNOWN,
-    details?: any,
+    details?: unknown,
     retryable: boolean = false
 ): AppError {
-    return {
-        message,
+    return Object.assign(new Error(message), {
         code,
         details,
         retryable,
         timestamp: Date.now()
-    };
+    });
 }
 
 export function isRetryable(error: unknown): boolean {
@@ -76,7 +75,7 @@ export async function withRetry<T>(
 
             if (attempt < maxRetries && shouldRetry(error)) {
                 const backoffDelay = delayMs * Math.pow(2, attempt);
-                await new Promise(resolve => setTimeout(resolve, backoffDelay));
+                await new Promise((resolve) => setTimeout(resolve, backoffDelay));
                 continue;
             }
 

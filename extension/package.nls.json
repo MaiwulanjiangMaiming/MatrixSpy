@@ -1,7 +1,7 @@
 {
   "command.matrixspy.openFile.title": "Open MAT File",
   "command.matrixspy.export.title": "Export Data",
-  "command.matrixspy.generateCode.title": "Generate Python Code",
+  "command.matrixspy.generateCode.title": "Generate Python or MATLAB Code",
   "command.matrixspy.refreshVariables.title": "Refresh Variables",
   "command.matrixspy.installDeps.title": "Install Python Dependencies",
   "command.matrixspy.testEnvironment.title": "Test Python Environment",
@@ -21,6 +21,5 @@
   "configuration.matrixspy.maxDataSize.deprecation": "Use matrixspy.maxFileSizeMB instead. This setting is kept for backward compatibility and will be removed in a future release.",
   "configuration.matrixspy.enableImage.description": "Deprecated: this setting has no effect. Image MAT data features are always enabled.",
   "configuration.matrixspy.enableImage.deprecation": "This setting has no effect and is kept for backward compatibility. Image MAT data features are always enabled. It will be removed in a future release.",
-  "configuration.matrixspy.customColormaps.description": "Custom colormaps defined as key-point arrays. Each colormap is an array of [position, r, g, b] tuples where position is 0.0-1.0 and r,g,b are 0-255. Example: {\"myCmap\": [[0, 0, 0, 0], [0.5, 255, 0, 0], [1.0, 255, 255, 255]]}",
-  "configuration.matrixspy.enableTelemetry.description": "Enable anonymous usage telemetry to help improve MatrixSpy"
+  "configuration.matrixspy.customColormaps.description": "Custom colormaps defined as key-point arrays. Each colormap is an array of [position, r, g, b] tuples where position is 0.0-1.0 and r,g,b are 0-255. Example: {\"myCmap\": [[0, 0, 0, 0], [0.5, 255, 0, 0], [1.0, 255, 255, 255]]}"
 }

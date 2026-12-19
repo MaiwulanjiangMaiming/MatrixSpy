@@ -17,12 +17,13 @@ export const COMMANDS = {
     OPEN_RECENT: 'matrixspy.openRecent',
     COPY_SUMMARY: 'matrixspy.copySummary',
     RENAME_VARIABLE: 'matrixspy.renameVariable',
+    ADD_VARIABLE: 'matrixspy.addVariable',
     DELETE_VARIABLE: 'matrixspy.deleteVariable'
 } as const;
 
 export const CONFIG_KEYS = {
     PYTHON_PATH: 'pythonPath',
-    ENABLE_TELEMETRY: 'enableTelemetry',
+    MAX_FILE_SIZE_MB: 'maxFileSizeMB',
     CUSTOM_COLORMAPS: 'customColormaps'
 } as const;
 

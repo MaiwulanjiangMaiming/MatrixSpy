@@ -1,7 +1,7 @@
 {
   "command.matrixspy.openFile.title": "打开 MAT 文件",
   "command.matrixspy.export.title": "导出数据",
-  "command.matrixspy.generateCode.title": "生成 Python 代码",
+  "command.matrixspy.generateCode.title": "生成 Python 或 MATLAB 代码",
   "command.matrixspy.refreshVariables.title": "刷新变量",
   "command.matrixspy.installDeps.title": "安装 Python 依赖",
   "command.matrixspy.testEnvironment.title": "测试 Python 环境",
@@ -21,6 +21,5 @@
   "configuration.matrixspy.maxDataSize.deprecation": "请改用 matrixspy.maxFileSizeMB。此设置仅为向后兼容保留，将在未来版本中移除。",
   "configuration.matrixspy.enableImage.description": "已弃用：此设置无效。图像 MAT 数据功能始终启用。",
   "configuration.matrixspy.enableImage.deprecation": "此设置无效，仅为向后兼容保留。图像 MAT 数据功能始终启用，将在未来版本中移除。",
-  "configuration.matrixspy.customColormaps.description": "自定义色图，以关键点数组定义。每个色图是 [position, r, g, b] 元组的数组，其中 position 为 0.0-1.0，r、g、b 为 0-255。示例：{\"myCmap\": [[0, 0, 0, 0], [0.5, 255, 0, 0], [1.0, 255, 255, 255]]}",
-  "configuration.matrixspy.enableTelemetry.description": "启用匿名使用遥测以帮助改进 MatrixSpy"
+  "configuration.matrixspy.customColormaps.description": "自定义色图，以关键点数组定义。每个色图是 [position, r, g, b] 元组的数组，其中 position 为 0.0-1.0，r、g、b 为 0-255。示例：{\"myCmap\": [[0, 0, 0, 0], [0.5, 255, 0, 0], [1.0, 255, 255, 255]]}"
 }

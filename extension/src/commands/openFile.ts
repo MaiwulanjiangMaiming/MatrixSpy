@@ -1,14 +1,17 @@
 import * as vscode from 'vscode';
 
-export async function openFileCommand(): Promise<void> {
-    const fileUris = await vscode.window.showOpenDialog({
-        canSelectMany: false,
-        openLabel: 'Open MAT File',
-        filters: {
-            'MAT Files': ['mat'],
-            'All Files': ['*']
-        }
-    });
+export async function openFileCommand(uri?: vscode.Uri): Promise<void> {
+    const fileUris =
+        uri?.fsPath && /\.mat$/i.test(uri.fsPath)
+            ? [uri]
+            : await vscode.window.showOpenDialog({
+                  canSelectMany: false,
+                  openLabel: 'Open MAT File',
+                  filters: {
+                      'MAT Files': ['mat'],
+                      'All Files': ['*']
+                  }
+              });
 
     if (!fileUris || fileUris.length === 0) {
         return;

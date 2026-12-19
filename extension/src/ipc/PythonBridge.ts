@@ -2,288 +2,250 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
-import { spawn, ChildProcess } from 'child_process';
-import { ParserResult } from '../types';
-import { createError, ERROR_CODES } from '../utils/errorHandler';
+import { spawn, execFile, ChildProcess } from 'child_process';
+import { StringDecoder } from 'string_decoder';
+import { MatStatistics, ParserResult, PlaneOptions, SliceResult, SaveRequest, WriteResult } from '../types';
+import { createError, ERROR_CODES, getUserMessage } from '../utils/errorHandler';
 
 export interface DependencyCheckResult {
     pythonFound: boolean;
     pythonVersion: string | null;
-    /** Interpreter actually selected for use (best candidate). Null when no
-     *  runnable Python was found. */
     effectivePath: string | null;
     missingPackages: string[];
     allDependenciesMet: boolean;
+    excel?: boolean;
 }
-
 interface PendingRequest {
-    resolve: (value: any) => void;
-    reject: (reason: any) => void;
-    timer: ReturnType<typeof setTimeout>;
+    resolve: (value: unknown) => void;
+    reject: (reason: unknown) => void;
+    timer?: ReturnType<typeof setTimeout>;
+    cleanup?: () => void;
+    write: boolean;
 }
-
-/** Optional per-request options for sendRequest. */
-interface SendRequestOptions {
-    /** Override the default 60s timeout. */
+interface RequestOptions {
     timeoutMs?: number;
-    /** Progress callback keyed by requestId so concurrent loads don't crosstalk. */
     progressCallback?: (progress: number, stage: string) => void;
-    /** AbortSignal to cancel the request without waiting for the daemon response. */
     signal?: AbortSignal;
 }
+export interface CompareOptions {
+    rtol?: number;
+    atol?: number;
+    equal_nan?: boolean;
+}
+export interface Difference {
+    shape?: number[];
+    dtype1?: string;
+    dtype2?: string;
+    note?: string;
+    diff_abs_max?: number | null;
+    diff_abs_mean?: number | null;
+    mismatch_count?: number;
+    max_index?: number[];
+    relative_max?: number | null;
+    first_nonfinite_index?: number[];
+    nonfinite_mismatch_count?: number;
+    shape1?: number[];
+    shape2?: number[];
+}
+export interface CompareResult {
+    success: boolean;
+    added: string[];
+    deleted: string[];
+    modified: string[];
+    unchanged: string[];
+    uncomparable: string[];
+    failed: string[];
+    fingerprints: string[];
+    diff_details: Record<string, Difference>;
+}
+const packages = ['numpy', 'scipy', 'h5py'];
+const check = `import sys,json,importlib
+missing=[]
+for name in ${JSON.stringify([...packages, 'openpyxl'])}:
+    try: importlib.import_module(name)
+    except Exception: missing.append(name)
+print(json.dumps(dict(version=sys.version.split()[0],path=sys.executable,missing=missing)))`;
 
 export class PythonBridge {
+    private static readonly MAX_STDOUT_BUFFER = 64 * 1024 * 1024;
+    private static readonly checking = new Map<string, Promise<DependencyCheckResult>>();
     private readonly scriptPath: string;
     private daemonProcess: ChildProcess | null = null;
+    private lastPythonPath: string | null = null;
+    private resolvedInterpreter: { configuredPath: string; effectivePath: string } | null = null;
+    private startPromise: Promise<void> | null = null;
     private disposed = false;
     private nextRequestId = 1;
     private pendingRequests = new Map<number, PendingRequest>();
-    /** Per-requestId progress callbacks. Keyed by requestId (not by file path)
-     *  so that two concurrent load_file calls never deliver each other's
-     *  progress events. */
-    private progressCallbacks = new Map<number, (progress: number, stage: string) => void>();
+    private progressCallbacks = new Map<number, NonNullable<RequestOptions['progressCallback']>>();
+    private decoder = new StringDecoder('utf8');
     private stdoutBuffer = '';
-    private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
-    private currentFilePath: string | null = null;
-    /** Default request timeout. Long operations (load_file) override this. */
-    private readonly defaultTimeoutMs = 60000;
-    private restarting = false;
-    /** Singleton lock so concurrent callers don't spawn multiple daemons. */
-    private startPromise: Promise<void> | null = null;
-    /** Bounded stdout buffer to avoid unbounded memory growth on malformed peers. */
-    private static readonly MAX_STDOUT_BUFFER = 64 * 1024 * 1024;
-    /** Bound on a single request line length accepted from the daemon. */
-    private static readonly MAX_FILE_SIZE_MB = 100;
-    /** Last pythonPath used to spawn the daemon. Tracked so we can detect
-     *  setting changes and respawn the daemon with a new interpreter. */
-    private lastPythonPath: string | null = null;
-    /** Cache of the interpreter chosen by the last dependency check, keyed
-     *  by the configured pythonPath it was resolved for. Avoids re-probing
-     *  candidates on every daemon spawn; invalidated automatically when the
-     *  `matrixspy.pythonPath` setting changes. */
-    private resolvedInterpreter: { configuredPath: string; effectivePath: string | null } | null = null;
+    private discarding = false;
+    private daemonReadyReceived = false;
+    private heartbeatInterval?: ReturnType<typeof setInterval>;
 
-    constructor(private readonly context: vscode.ExtensionContext) {
-        const extensionPath = context.extensionPath;
-        this.scriptPath = path.join(extensionPath, 'python', 'high_perf_parser.py');
+    constructor(context: vscode.ExtensionContext) {
+        this.scriptPath = path.join(context.extensionPath, 'python', 'high_perf_parser.py');
     }
 
-    /**
-     * Read the currently configured Python interpreter path.
-     *
-     * The setting is read on every call (not cached in the constructor) so
-     * that users who change `matrixspy.pythonPath` in Settings get the new
-     * interpreter on the next request without having to reload the window.
-     */
     private get pythonPath(): string {
-        const config = vscode.workspace.getConfiguration('matrixspy');
-        const configured = config.get<string>('pythonPath', 'python3');
-        // On Windows the default `python3` rarely exists; fall back to `python`
-        // for users who never touched the setting. If the user explicitly set
-        // a path, respect it as-is (checkDependencies will still try the
-        // platform fallbacks as a safety net).
-        if (configured === 'python3' && process.platform === 'win32') {
-            return 'python';
-        }
-        return configured;
+        return vscode.workspace.getConfiguration('matrixspy').get<string>('pythonPath', 'python3');
     }
 
-    static async checkDependencies(pythonPath: string): Promise<DependencyCheckResult> {
-        const requiredPackages = ['scipy', 'numpy', 'h5py', 'mat73'];
-        const result: DependencyCheckResult = {
+    private static pythonCandidates(configured: string): string[] {
+        const home = os.homedir();
+        const win = process.platform === 'win32';
+        const local = path.join(home, '.matrixspy-venv', win ? 'Scripts/python.exe' : 'bin/python');
+        const candidates = win
+            ? [local, 'python', 'py', 'python3']
+            : [
+                  local,
+                  'python3',
+                  'python',
+                  '/opt/homebrew/bin/python3',
+                  '/usr/local/bin/python3',
+                  '/opt/anaconda3/bin/python',
+                  '/opt/miniconda3/bin/python',
+                  path.join(home, 'anaconda3/bin/python'),
+                  path.join(home, 'miniconda3/bin/python')
+              ];
+        return [...new Set([configured, ...candidates])].filter(
+            (p) => p && (!path.isAbsolute(p) || fs.existsSync(p))
+        );
+    }
+
+    static probe(candidate: string): Promise<DependencyCheckResult | undefined> {
+        return new Promise((resolve) => {
+            execFile(
+                candidate,
+                ['-B', '-c', check],
+                {
+                    timeout: 15000,
+                    windowsHide: true,
+                    encoding: 'utf8',
+                    cwd: os.homedir()
+                },
+                (error, output) => {
+                    if (error || !output.trim()) {
+                        resolve(undefined);
+                        return;
+                    }
+                    try {
+                        const info = JSON.parse(output.trim().split('\n').pop()!);
+                        if (
+                            !Array.isArray(info.missing) ||
+                            !info.path ||
+                            !/^3\.\d+\./.test(info.version) ||
+                            Number(info.version.split('.')[1]) < 10
+                        ) {
+                            resolve(undefined);
+                            return;
+                        }
+                        const missing = packages.filter((k) => info.missing.includes(k));
+                        resolve({
+                            pythonFound: true,
+                            pythonVersion: 'Python ' + info.version,
+                            effectivePath: info.path,
+                            missingPackages: missing,
+                            allDependenciesMet: !missing.length,
+                            excel: !info.missing.includes('openpyxl')
+                        });
+                    } catch {
+                        resolve(undefined);
+                    }
+                }
+            );
+        });
+    }
+
+    static checkDependencies(configured: string): Promise<DependencyCheckResult> {
+        const ongoing = this.checking.get(configured);
+        if (ongoing) {
+            return ongoing;
+        }
+        const work = this.discover(configured).finally(() => this.checking.delete(configured));
+        this.checking.set(configured, work);
+        return work;
+    }
+
+    private static async discover(configured: string): Promise<DependencyCheckResult> {
+        let best: DependencyCheckResult = {
             pythonFound: false,
             pythonVersion: null,
             effectivePath: null,
-            missingPackages: [...requiredPackages],
+            missingPackages: [...packages],
             allDependenciesMet: false
         };
-
-        // Probe every candidate for a runnable interpreter. Absolute-path
-        // candidates that don't exist on disk are skipped without spawning.
-        // We intentionally probe ALL runnable candidates (instead of stopping
-        // at the first) so we can pick one that actually has the required
-        // packages: the first `python3` on PATH is often a bare system
-        // interpreter (e.g. macOS /usr/bin/python3 when the host app is
-        // launched from the Dock with a minimal PATH).
-        const runnable: { path: string; version: string }[] = [];
-        for (const candidate of PythonBridge.pythonCandidates(pythonPath)) {
-            if (candidate.includes('/') && !fs.existsSync(candidate)) {
-                continue;
-            }
-            const probe = await PythonBridge.probePythonVersion(candidate, 5000);
-            if (probe.found && probe.version) {
-                runnable.push({ path: candidate, version: probe.version });
-                if (runnable.length >= 4) {
-                    break;
+        const candidates = this.pythonCandidates(configured);
+        // An explicitly chosen, complete environment always wins. Probe fallbacks in small batches.
+        for (let i = 0; i < candidates.length; i += i ? 2 : 1) {
+            const batch = candidates.slice(i, i + (i ? 2 : 1));
+            const results = await Promise.all(batch.map((c) => this.probe(c)));
+            for (const result of results) {
+                if (!result) {
+                    continue;
+                }
+                if (result.allDependenciesMet) {
+                    return result;
+                }
+                if (!best.pythonFound || result.missingPackages.length < best.missingPackages.length) {
+                    best = result;
                 }
             }
         }
-        if (runnable.length === 0) {
-            return result;
+        return best;
+    }
+
+    invalidateEnvironment(): void {
+        this.resolvedInterpreter = null;
+    }
+
+    private async resolveInterpreter(): Promise<string> {
+        const configuredPath = this.pythonPath;
+        if (this.resolvedInterpreter?.configuredPath === configuredPath) {
+            return this.resolvedInterpreter.effectivePath;
         }
-
-        // Check required packages for every runnable candidate in parallel.
-        const missingLists = await Promise.all(
-            runnable.map(entry => PythonBridge.checkPackagesFor(entry.path))
-        );
-
-        // Prefer the first candidate (in priority order) with all required
-        // packages; if none is complete, keep the one with the fewest missing
-        // packages so the setup UI reports the most accurate gap.
-        let best = 0;
-        for (let i = 1; i < runnable.length; i++) {
-            if (missingLists[i].length === 0) {
-                best = i;
-                break;
-            }
-            if (missingLists[i].length < missingLists[best].length) {
-                best = i;
-            }
+        const result = await PythonBridge.checkDependencies(configuredPath);
+        if (!result.effectivePath) {
+            throw new Error('Python 3 not found. Open MatrixSpy: Show Setup Wizard.');
         }
-
-        result.pythonFound = true;
-        result.pythonVersion = runnable[best].version;
-        result.effectivePath = runnable[best].path;
-        result.missingPackages = missingLists[best];
-        result.allDependenciesMet = missingLists[best].length === 0;
-        return result;
-    }
-
-    /**
-     * Check which required packages are missing on the given interpreter.
-     * Returns the list of missing package names (empty = all present).
-     */
-    private static checkPackagesFor(pythonPath: string): Promise<string[]> {
-        return new Promise((resolve) => {
-            const checkProc = spawn(pythonPath, [
-                '-c',
-                `import sys; packages = ['scipy', 'numpy', 'h5py', 'mat73']; missing = [];
-for p in packages:
-    try:
-        __import__(p)
-    except ImportError:
-        missing.append(p)
-print(','.join(missing))`
-            ]);
-
-            let checkStdout = '';
-
-            const checkTimeoutId = setTimeout(() => {
-                checkProc.kill();
-                resolve(['scipy', 'numpy', 'h5py', 'mat73']);
-            }, 15000);
-
-            checkProc.stdout?.on('data', (data: Buffer) => {
-                checkStdout += data.toString();
-            });
-
-            checkProc.on('close', () => {
-                clearTimeout(checkTimeoutId);
-                const missingStr = checkStdout.trim();
-                resolve(missingStr ? missingStr.split(',').filter(s => s) : []);
-            });
-
-            checkProc.on('error', () => {
-                clearTimeout(checkTimeoutId);
-                resolve(['scipy', 'numpy', 'h5py', 'mat73']);
-            });
-        });
-    }
-
-    /**
-     * Build a de-duplicated list of Python interpreter candidates to try.
-     * The configured path is always first; platform-appropriate fallbacks
-     * follow so that Windows users with the default `python3` setting still
-     * get discovered via `python` or `py`. On macOS/Linux we additionally
-     * probe well-known absolute interpreter locations: when the host app is
-     * launched from the GUI the inherited PATH is minimal and bare names
-     * resolve to a bare system interpreter, while the user's actual
-     * package-complete install (homebrew, conda) lives elsewhere.
-     */
-    private static pythonCandidates(configuredPath: string): string[] {
-        const isWin = process.platform === 'win32';
-        const fallback = isWin ? ['python', 'py', 'python3'] : ['python3', 'python'];
-        const extra = isWin ? [] : [
-            '/opt/homebrew/bin/python3',
-            '/usr/local/bin/python3',
-            '/opt/anaconda3/bin/python',
-            '/opt/miniconda3/bin/python',
-            path.join(os.homedir(), 'anaconda3', 'bin', 'python'),
-            path.join(os.homedir(), 'miniconda3', 'bin', 'python')
-        ];
-        return Array.from(new Set([configuredPath, ...fallback, ...extra]));
-    }
-
-    /**
-     * Probe a single Python candidate by spawning `--version`. Resolves with
-     * `found: true` and the version string on success, `found: false` on
-     * timeout, spawn error, or empty output.
-     */
-    private static probePythonVersion(candidate: string, timeoutMs: number): Promise<{ found: boolean; version: string | null }> {
-        return new Promise((resolve) => {
-            let proc: ChildProcess;
-            try {
-                proc = spawn(candidate, ['--version']);
-            } catch {
-                resolve({ found: false, version: null });
-                return;
-            }
-            let stdout = '';
-            let stderr = '';
-            const timeoutId = setTimeout(() => {
-                try { proc.kill(); } catch { /* noop */ }
-                resolve({ found: false, version: null });
-            }, timeoutMs);
-            proc.stdout?.on('data', (d: Buffer) => { stdout += d.toString(); });
-            proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString(); });
-            proc.on('close', () => {
-                clearTimeout(timeoutId);
-                const out = (stdout || stderr).trim();
-                if (!out) {
-                    resolve({ found: false, version: null });
-                } else {
-                    resolve({ found: true, version: out });
-                }
-            });
-            proc.on('error', () => {
-                clearTimeout(timeoutId);
-                resolve({ found: false, version: null });
-            });
-        });
+        if (!result.allDependenciesMet) {
+            throw new Error(
+                `${result.effectivePath} is missing ${result.missingPackages.join(', ')}. Run MatrixSpy: Install Python Dependencies.`
+            );
+        }
+        this.resolvedInterpreter = { configuredPath, effectivePath: result.effectivePath };
+        return result.effectivePath;
     }
 
     private async ensureDaemon(): Promise<void> {
-        // Resolve the best available interpreter for the configured
-        // matrixspy.pythonPath. The bare-name default ("python3") often
-        // resolves to an interpreter without the required packages, so the
-        // daemon must be spawned with the package-aware candidate chosen by
-        // checkDependencies instead.
-        const interpreter = await this.resolveInterpreter();
-
-        // If the resolved interpreter changed since the daemon was spawned
-        // (setting change or packages installed elsewhere), tear down the old
-        // daemon so the next request starts a fresh one with the new
-        // interpreter. Without this, the daemon would keep using the old
-        // Python even after the user updated the setting.
-        if (this.daemonProcess && this.daemonProcess.exitCode === null
-            && this.lastPythonPath !== null && this.lastPythonPath !== interpreter) {
-            this.stopHeartbeat();
-            this.killProcess(this.daemonProcess);
-            this.daemonProcess = null;
-            this.daemonReadyReceived = false;
-            this.lastPythonPath = null;
-            // Reject any in-flight requests on the old daemon so callers
-            // don't hang waiting for a response that will never come.
-            this.rejectAllPending('Python interpreter changed; daemon restarting');
+        if (this.disposed) {
+            throw new Error('PythonBridge disposed');
         }
-
-        if (this.daemonProcess && this.daemonProcess.exitCode === null) {
+        const interpreter = await this.resolveInterpreter();
+        if (this.disposed) {
+            throw new Error('PythonBridge disposed');
+        }
+        if (this.startPromise) {
+            await this.startPromise;
+            if (this.lastPythonPath !== interpreter) {
+                return this.ensureDaemon();
+            }
             return;
         }
-        // Singleton lock: concurrent callers share the same startup promise
-        // so we never spawn two daemon processes.
-        if (this.startPromise) {
-            return this.startPromise;
+        if (
+            this.daemonProcess &&
+            this.daemonProcess.exitCode === null &&
+            this.lastPythonPath === interpreter &&
+            this.daemonReadyReceived
+        ) {
+            return;
+        }
+        if (this.daemonProcess) {
+            if ([...this.pendingRequests.values()].some((p) => p.write)) {
+                throw new Error('A write is in progress. Retry after it completes.');
+            }
+            this.retire(this.daemonProcess, 'Python interpreter changed');
         }
         this.startPromise = this.startDaemon(interpreter).finally(() => {
             this.startPromise = null;
@@ -291,651 +253,356 @@ print(','.join(missing))`
         return this.startPromise;
     }
 
-    /**
-     * Resolve which interpreter should actually be used to spawn the daemon.
-     *
-     * Delegates to checkDependencies, which probes every candidate and picks
-     * one that has all required packages (see its doc). The result is cached
-     * per configured pythonPath so the probe cost is paid once per setting
-     * value, not on every request.
-     */
-    private async resolveInterpreter(): Promise<string> {
-        const configured = this.pythonPath;
-        if (this.resolvedInterpreter
-            && this.resolvedInterpreter.configuredPath === configured
-            && this.resolvedInterpreter.effectivePath) {
-            return this.resolvedInterpreter.effectivePath;
+    private retire(child: ChildProcess, reason: string): void {
+        if (this.daemonProcess !== child) {
+            return;
         }
-        const depResult = await PythonBridge.checkDependencies(configured);
-        const effectivePath = depResult.effectivePath || configured;
-        this.resolvedInterpreter = { configuredPath: configured, effectivePath };
-        return effectivePath;
+        this.daemonProcess = null;
+        this.lastPythonPath = null;
+        this.daemonReadyReceived = false;
+        this.stdoutBuffer = '';
+        this.decoder = new StringDecoder('utf8');
+        this.discarding = false;
+        this.stopHeartbeat();
+        this.rejectAllPending(reason);
+        if (child.exitCode === null && !child.killed) {
+            child.kill();
+        }
     }
 
-    private startDaemon(pythonPath: string): Promise<void> {
+    private startDaemon(interpreter: string): Promise<void> {
         return new Promise((resolve, reject) => {
-            this.daemonProcess = spawn(pythonPath, [this.scriptPath, '--daemon'], {
-                stdio: ['pipe', 'pipe', 'pipe']
+            const child = spawn(interpreter, ['-B', '-u', this.scriptPath, '--daemon'], {
+                stdio: ['pipe', 'pipe', 'pipe'],
+                windowsHide: true,
+                env: { ...process.env, PYTHONIOENCODING: 'utf-8' }
             });
-
-            // Record the interpreter used for this daemon so ensureDaemon()
-            // can detect setting changes and respawn with a new interpreter.
-            this.lastPythonPath = pythonPath;
-
+            this.daemonProcess = child;
+            this.lastPythonPath = interpreter;
+            let stderr = '';
             let started = false;
-            let stderrBuffer = '';
-            const startupTimeout = setTimeout(() => {
+            const fail = (reason: string) => {
+                clearTimeout(timeout);
                 if (!started) {
-                    this.killProcess(this.daemonProcess);
-                    this.daemonProcess = null;
-                    reject(new Error(`Daemon startup timeout. Stderr: ${stderrBuffer.slice(-500)}`));
+                    reject(new Error(reason));
                 }
-            }, 15000);
-
-            this.daemonProcess.stdout?.on('data', (data: Buffer) => {
+                this.retire(child, reason);
+            };
+            const timeout = setTimeout(() => fail('Python startup timed out: ' + stderr), 30000);
+            child.on('error', (e) => fail(e.message));
+            child.stdin?.on('error', (e) => fail(e.message));
+            child.once('close', (code) => fail(`Python exited (${code}). ${stderr}`));
+            child.stderr?.on('data', (chunk) => {
+                stderr = (stderr + chunk.toString()).slice(-1000);
+            });
+            child.stdout?.on('data', (data: Buffer) => {
+                if (this.daemonProcess !== child) {
+                    return;
+                }
                 this.handleStdoutData(data);
-                // Resolve on the explicit "ready" handshake emitted by the daemon,
-                // not on arbitrary stdout bytes. This removes the race where the
-                // promise resolved on import warnings etc.
                 if (!started && this.daemonReadyReceived) {
                     started = true;
-                    clearTimeout(startupTimeout);
+                    clearTimeout(timeout);
+                    this.startHeartbeat(child);
                     resolve();
                 }
             });
-
-            this.daemonProcess.stderr?.on('data', (data: Buffer) => {
-                const msg = data.toString();
-                stderrBuffer += msg;
-                if (msg.trim()) {
-                    console.warn('[MatrixSpy] Daemon stderr:', msg.trim());
-                }
-            });
-
-            this.daemonProcess.on('close', (code: number) => {
-                clearTimeout(startupTimeout);
-                this.daemonProcess = null;
-                this.daemonReadyReceived = false;
-                this.rejectAllPending(`Daemon process exited with code ${code}`);
-                if (!started) {
-                    // Surface the interpreter's stderr (e.g.
-                    // "ModuleNotFoundError: No module named 'h5py'") so users
-                    // see WHY the daemon died, not just the exit code.
-                    const stderrTail = stderrBuffer.trim().slice(-800);
-                    reject(new Error(
-                        `Daemon process exited with code ${code}`
-                        + (stderrTail ? `. Stderr: ${stderrTail}` : '')
-                    ));
-                } else if (!this.disposed && !this.restarting) {
-                    this.handleCrashRecovery();
-                }
-            });
-
-            this.daemonProcess.on('error', (error: Error) => {
-                clearTimeout(startupTimeout);
-                this.daemonProcess = null;
-                this.daemonReadyReceived = false;
-                this.rejectAllPending(`Daemon process error: ${error.message}`);
-                if (!started) {
-                    reject(error);
-                }
-            });
-
-            this.startHeartbeat();
         });
-    }
-
-    /** Flag set when the daemon emits its ready handshake. */
-    private daemonReadyReceived = false;
-
-    private handleStdoutData(data: Buffer): void {
-        this.stdoutBuffer += data.toString();
-        // Guard against unbounded buffer growth. Instead of clearing the
-        // entire buffer (which loses all pending responses mid-stream),
-        // truncate to the tail after the last newline so the most recent
-        // in-progress line is preserved.
-        if (this.stdoutBuffer.length > PythonBridge.MAX_STDOUT_BUFFER) {
-            const lastNewline = this.stdoutBuffer.lastIndexOf('\n');
-            if (lastNewline >= 0) {
-                this.stdoutBuffer = this.stdoutBuffer.slice(lastNewline + 1);
-            } else {
-                // No newline at all — a single line is enormous. Drop it.
-                this.stdoutBuffer = '';
-            }
-            console.warn('[MatrixSpy] stdout buffer exceeded limit, truncated to last line.');
-        }
-        const lines = this.stdoutBuffer.split('\n');
-        this.stdoutBuffer = lines.pop() || '';
-
-        for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed) {continue;}
-
-            try {
-                const response = JSON.parse(trimmed);
-                // Recognize the daemon's ready handshake so startDaemon can resolve.
-                if (response && response.action === 'ready' && response._request_id === undefined) {
-                    this.daemonReadyReceived = true;
-                    continue;
-                }
-                this.handleResponse(response);
-            } catch {
-                console.warn('[MatrixSpy] Failed to parse daemon response:', trimmed.substring(0, 200));
-            }
-        }
-    }
-
-    private handleResponse(response: any): void {
-        const requestId = response._request_id;
-
-        if (requestId !== undefined && 'progress' in response && !('success' in response)) {
-            // Route progress to the specific request that registered it,
-            // so concurrent loads never receive each other's events.
-            const cb = this.progressCallbacks.get(requestId);
-            if (cb) {
-                cb(response.progress, response.stage || '');
-            }
-            return;
-        }
-
-        if (requestId !== undefined && this.pendingRequests.has(requestId)) {
-            const pending = this.pendingRequests.get(requestId)!;
-            this.pendingRequests.delete(requestId);
-            this.progressCallbacks.delete(requestId);
-            clearTimeout(pending.timer);
-            pending.resolve(response);
-        }
-    }
-
-    private rejectAllPending(reason: string): void {
-        for (const pending of this.pendingRequests.values()) {
-            clearTimeout(pending.timer);
-            pending.reject(createError(reason, ERROR_CODES.UNKNOWN, null, true));
-        }
-        this.pendingRequests.clear();
-        this.progressCallbacks.clear();
-    }
-
-    private async handleCrashRecovery(): Promise<void> {
-        if (this.disposed || this.restarting) {return;}
-        this.restarting = true;
-
-        try {
-            const interpreter = await this.resolveInterpreter();
-            await this.startDaemon(interpreter);
-
-            if (this.currentFilePath) {
-                try {
-                    await this.sendRequest({
-                        action: 'load_file',
-                        path: this.currentFilePath
-                    });
-                } catch {
-                    // best effort
-                }
-            }
-        } catch {
-            // restart failed, will try again on next request
-        } finally {
-            this.restarting = false;
-        }
-    }
-
-    private startHeartbeat(): void {
-        this.stopHeartbeat();
-        this.heartbeatInterval = setInterval(async () => {
-            if (this.disposed || !this.daemonProcess || this.daemonProcess.exitCode !== null) {
-                return;
-            }
-            // If there are pending requests, the daemon is alive and busy
-            // (e.g. parsing a large file). Skip the heartbeat ping to avoid
-            // killing a healthy-but-busy daemon whose ping response would
-            // be queued behind a long-running operation. The request itself
-            // is the liveness proof; its own timeout handles failures.
-            if (this.pendingRequests.size > 0) {
-                return;
-            }
-
-            try {
-                const result = await this.sendRequest(
-                    { action: 'ping' },
-                    { timeoutMs: 10000 }
-                );
-
-                if (!result || result.action !== 'pong') {
-                    throw new Error('Invalid heartbeat response');
-                }
-            } catch {
-                if (!this.disposed && this.daemonProcess && this.daemonProcess.exitCode === null) {
-                    this.killProcess(this.daemonProcess);
-                    this.daemonProcess = null;
-                    this.handleCrashRecovery();
-                }
-            }
-        }, 30000);
     }
 
     private stopHeartbeat(): void {
-        if (this.heartbeatInterval !== null) {
-            clearInterval(this.heartbeatInterval);
-            this.heartbeatInterval = null;
+        clearInterval(this.heartbeatInterval);
+        this.heartbeatInterval = undefined;
+    }
+
+    private startHeartbeat(child: ChildProcess): void {
+        this.stopHeartbeat();
+        this.heartbeatInterval = setInterval(async () => {
+            if (this.disposed || this.daemonProcess !== child || this.pendingRequests.size) {
+                return;
+            }
+            try {
+                const res = await this.sendRequest<{ action: string }>({ action: 'ping' }, { timeoutMs: 10000 });
+                if (res.action !== 'pong') {
+                    throw new Error('Missing heartbeat');
+                }
+            } catch {
+                if (!this.pendingRequests.size) {
+                    this.retire(child, 'Python stopped responding');
+                }
+            }
+        }, 30000);
+        this.heartbeatInterval.unref?.();
+    }
+
+    private handleStdoutData(data: Buffer): void {
+        const chunk = this.decoder.write(data);
+        // Scan each incoming chunk once. Re-splitting the entire accumulated line is quadratic.
+        let start = 0;
+        while (start < chunk.length) {
+            const end = chunk.indexOf('\n', start);
+            const part = chunk.slice(start, end < 0 ? undefined : end);
+            if (!this.discarding && this.stdoutBuffer.length + part.length > PythonBridge.MAX_STDOUT_BUFFER) {
+                this.stdoutBuffer = '';
+                this.discarding = true;
+                this.rejectAllPending('Response exceeds 64 MiB. Request a smaller plane or region.', false);
+            }
+            if (!this.discarding) {
+                this.stdoutBuffer += part;
+            }
+            if (end < 0) {
+                return;
+            }
+            const line = this.stdoutBuffer;
+            this.stdoutBuffer = '';
+            this.discarding = false;
+            start = end + 1;
+            if (!line.trim()) {
+                continue;
+            }
+            let message;
+            try {
+                message = JSON.parse(line);
+            } catch {
+                continue;
+            }
+            if (!message || typeof message !== 'object') {
+                continue;
+            }
+            const id = message._request_id;
+            if (message.action === 'ready' && id === undefined) {
+                this.daemonReadyReceived = true;
+            } else if ('progress' in message && !('success' in message)) {
+                this.progressCallbacks.get(id)?.(message.progress, message.stage || '');
+            } else if (id !== undefined) {
+                this.take(id)?.resolve(message);
+            } else if (message.code === 'REQUEST_TOO_LARGE') {
+                this.rejectAllPending('Request exceeds the daemon limit', false);
+            }
         }
     }
 
-    private async sendRequest(request: object, options?: SendRequestOptions): Promise<any> {
-        if (this.disposed) {
-            throw createError('PythonBridge has been disposed', ERROR_CODES.UNKNOWN, null, false);
+    private take(id: number) {
+        const pending = this.pendingRequests.get(id);
+        if (!pending) {
+            return;
         }
+        clearTimeout(pending.timer);
+        pending.cleanup?.();
+        this.progressCallbacks.delete(id);
+        this.pendingRequests.delete(id);
+        return pending;
+    }
 
-        try {
-            await this.ensureDaemon();
-        } catch (err) {
+    private rejectAllPending(message: string, includeWrites = true) {
+        for (const [id, p] of this.pendingRequests) {
+            if (includeWrites || !p.write) {
+                this.take(id)?.reject(new Error(message));
+            }
+        }
+    }
+
+    private notify(request: object) {
+        if (!this.daemonReadyReceived || !this.daemonProcess?.stdin?.writable) {
+            return;
+        }
+        this.daemonProcess.stdin.write(JSON.stringify({ ...request, _request_id: this.nextRequestId++ }) + '\n');
+    }
+
+    closeFile(filePath: string) {
+        this.notify({ action: 'close_file', path: filePath });
+    }
+
+    private async sendRequest<T>(request: Record<string, unknown>, options: RequestOptions = {}): Promise<T> {
+        const { signal, progressCallback } = options;
+        signal?.throwIfAborted();
+        await this.ensureDaemon();
+        signal?.throwIfAborted();
+        const child = this.daemonProcess;
+        if (this.disposed || !child?.stdin?.writable) {
+            throw new Error('Python process unavailable. Retry.');
+        }
+        const id = this.nextRequestId++;
+        const write = ['save_file', 'export_data', 'export_hdf5', 'export_xlsx'].includes(String(request.action));
+        const line = JSON.stringify({ ...request, _request_id: id }) + '\n';
+        if (Buffer.byteLength(line) > PythonBridge.MAX_STDOUT_BUFFER) {
+            throw new Error('Request exceeds 64 MiB. Reduce the selection.');
+        }
+        return new Promise<T>((resolve, reject) => {
+            const cancel = (reason: Error) => {
+                const p = this.take(id);
+                if (p) {
+                    if (child === this.daemonProcess) {
+                        this.notify({ action: 'cancel_request', request_id: id });
+                    }
+                    p.reject(reason);
+                }
+            };
+            const onAbort = () => {
+                if (!write) {
+                    cancel(new Error('Request cancelled'));
+                } else if (child === this.daemonProcess) {
+                    this.notify({ action: 'cancel_request', request_id: id });
+                }
+            };
+            const pending: PendingRequest = { write, reject, resolve: (value) => resolve(value as T) };
+            // Never report a write as timed out while the daemon may still atomically commit it.
+            if (!write) {
+                pending.timer = setTimeout(
+                    () => cancel(new Error('Python request timed out')),
+                    options.timeoutMs ?? 60000
+                );
+            }
+            if (signal) {
+                signal.addEventListener('abort', onAbort, { once: true });
+                pending.cleanup = () => signal.removeEventListener('abort', onAbort);
+            }
+            this.pendingRequests.set(id, pending);
+            if (progressCallback) {
+                this.progressCallbacks.set(id, progressCallback);
+            }
+            try {
+                child.stdin!.write(line, (err) => {
+                    if (err) {
+                        this.take(id)?.reject(err);
+                    }
+                });
+            } catch (error) {
+                this.take(id)?.reject(error);
+            }
+        });
+    }
+
+    private getMaxFileSizeMB() {
+        const config = vscode.workspace.getConfiguration('matrixspy');
+        const customized = (name: string) => {
+            const values = config.inspect?.<number>(name);
+            return values?.workspaceFolderValue ?? values?.workspaceValue ?? values?.globalValue;
+        };
+        const value =
+            customized('maxFileSizeMB') ??
+            customized('maxDataSize') ??
+            config.get<number>('maxFileSizeMB') ??
+            config.get<number>('maxDataSize') ??
+            100;
+        return Number.isFinite(value) ? Math.max(1, Math.min(value, 4096)) : 100;
+    }
+
+    private checkFile(filePath: string) {
+        const size = fs.statSync(filePath).size / 1048576;
+        const limit = this.getMaxFileSizeMB();
+        if (size > limit) {
             throw createError(
-                `Failed to start daemon: ${err instanceof Error ? err.message : String(err)}`,
-                ERROR_CODES.PYTHON_NOT_FOUND,
-                null,
-                true
+                `File too large (${size.toFixed(1)} MiB). Increase matrixspy.maxFileSizeMB (${limit} MiB).`,
+                ERROR_CODES.FILE_TOO_LARGE
             );
         }
-
-        if (this.disposed) {
-            throw createError('PythonBridge has been disposed', ERROR_CODES.UNKNOWN, null, false);
-        }
-
-        const requestId = this.nextRequestId++;
-        const requestWithId = { ...request, _request_id: requestId };
-        const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
-
-        if (options?.progressCallback) {
-            this.progressCallbacks.set(requestId, options.progressCallback);
-        }
-
-        return new Promise<any>((resolve, reject) => {
-            const timer = setTimeout(() => {
-                this.pendingRequests.delete(requestId);
-                this.progressCallbacks.delete(requestId);
-                reject(createError('Daemon request timeout', ERROR_CODES.TIMEOUT, null, true));
-            }, timeoutMs);
-
-            // Support AbortSignal for client-side cancellation.
-            // The daemon still processes the request, but the response
-            // is discarded and the promise is rejected immediately.
-            const onAbort = () => {
-                this.pendingRequests.delete(requestId);
-                this.progressCallbacks.delete(requestId);
-                clearTimeout(timer);
-                reject(createError('Request cancelled', ERROR_CODES.TIMEOUT, null, false));
-            };
-            if (options?.signal) {
-                if (options.signal.aborted) {
-                    clearTimeout(timer);
-                    onAbort();
-                    return;
-                }
-                options.signal.addEventListener('abort', onAbort, { once: true });
-            }
-
-            this.pendingRequests.set(requestId, { resolve, reject, timer });
-
-            try {
-                const line = JSON.stringify(requestWithId) + '\n';
-                this.daemonProcess!.stdin!.write(line);
-            } catch (err) {
-                this.pendingRequests.delete(requestId);
-                this.progressCallbacks.delete(requestId);
-                clearTimeout(timer);
-                if (options?.signal) {
-                    options.signal.removeEventListener('abort', onAbort);
-                }
-                reject(createError(
-                    `Failed to write to daemon stdin: ${err instanceof Error ? err.message : String(err)}`,
-                    ERROR_CODES.UNKNOWN,
-                    null,
-                    true
-                ));
-            }
-        });
+        return size;
     }
 
-    /**
-     * Internal send that bypasses the disposed check. Used by dispose() to
-     * deliver the shutdown request before the disposed flag is set.
-     */
-    private async sendRawRequest(request: object): Promise<any> {
-        if (!this.daemonProcess || this.daemonProcess.exitCode !== null) {
-            throw new Error('Daemon not running');
+    private async read<T extends { success: boolean; error?: string }>(
+        payload: Record<string, unknown>,
+        options: RequestOptions
+    ): Promise<T> {
+        const result = await this.sendRequest<T>(payload, options);
+        if (!result.success) {
+            throw new Error(result.error || 'Unable to read MAT data');
         }
-        const requestId = this.nextRequestId++;
-        const requestWithId = { ...request, _request_id: requestId };
-        return new Promise<any>((resolve, reject) => {
-            const timer = setTimeout(() => {
-                this.pendingRequests.delete(requestId);
-                reject(new Error('Shutdown request timeout'));
-            }, 3000);
-            this.pendingRequests.set(requestId, { resolve, reject, timer });
-            try {
-                const line = JSON.stringify(requestWithId) + '\n';
-                this.daemonProcess!.stdin!.write(line);
-            } catch (err) {
-                this.pendingRequests.delete(requestId);
-                clearTimeout(timer);
-                reject(err);
-            }
-        });
-    }
-
-    private killProcess(proc: ChildProcess | null): void {
-        if (!proc || proc.exitCode !== null) {return;}
-
-        try {
-            proc.kill('SIGTERM');
-            setTimeout(() => {
-                if (proc.exitCode === null) {
-                    try { proc.kill('SIGKILL'); } catch { void 0; }
-                }
-            }, 3000);
-        } catch {
-            try { proc.kill('SIGKILL'); } catch { void 0; }
-        }
+        return result;
     }
 
     async parseFile(
         filePath: string,
-        progressCallback?: (progress: number, stage: string) => void
+        progressCallback?: RequestOptions['progressCallback'],
+        signal?: AbortSignal
     ): Promise<ParserResult> {
-        if (this.disposed) {
-            throw createError('PythonBridge has been disposed', ERROR_CODES.UNKNOWN, null, false);
-        }
-
-        if (!fs.existsSync(filePath)) {
-            throw createError(`File not found: ${filePath}`, ERROR_CODES.FILE_NOT_FOUND, null, false);
-        }
-
-        const stats = fs.statSync(filePath);
-        const fileSizeMB = stats.size / (1024 * 1024);
-        // Read the user-configurable threshold. The setting is documented as
-        // "maximum data size in number of elements"; we treat it as MB here
-        // so the gate is actually enforced (previously it was dead config).
-        const maxSizeMB = this.getMaxFileSizeMB();
-
-        if (fileSizeMB > maxSizeMB) {
-            throw createError(
-                `File too large (${fileSizeMB.toFixed(2)} MB). Maximum size is ${maxSizeMB} MB.`,
-                ERROR_CODES.FILE_TOO_LARGE,
-                { fileSize: fileSizeMB, maxSize: maxSizeMB },
-                false
-            );
-        }
-
-        this.currentFilePath = filePath;
-
-        // Dynamic timeout: base 60s + 2s per MB, capped at 300s. This
-        // prevents false timeouts on large v7.3 files whose mat73.loadmat
-        // + per-variable processing can legitimately exceed 60s.
-        const timeoutMs = Math.min(60000 + fileSizeMB * 2000, 300000);
-
-        try {
-            const result = await this.sendRequest(
-                {
-                    action: 'load_file',
-                    path: filePath
-                },
-                { timeoutMs, progressCallback }
-            );
-
-            if (!result.success) {
-                throw createError(
-                    result.error || 'Failed to parse MAT file',
-                    ERROR_CODES.INVALID_FILE_FORMAT,
-                    result,
-                    false
-                );
-            }
-
-            return result as ParserResult;
-        } catch (err) {
-            if (err && typeof err === 'object' && 'code' in err) {
-                throw err;
-            }
-            throw createError(
-                `Failed to parse file: ${err instanceof Error ? err.message : String(err)}`,
-                ERROR_CODES.UNKNOWN,
-                null,
-                true
-            );
-        }
+        const size = this.checkFile(filePath);
+        return this.read(
+            { action: 'load_file', path: filePath },
+            { progressCallback, signal, timeoutMs: Math.min(60000 + size * 2000, 300000) }
+        );
     }
 
-    async loadSlice(filePath: string, variableName: string, axis: number, index: number): Promise<any> {
-        if (this.disposed) {
-            throw createError('PythonBridge has been disposed', ERROR_CODES.UNKNOWN, null, false);
-        }
-
-        if (!fs.existsSync(filePath)) {
-            throw createError(`File not found: ${filePath}`, ERROR_CODES.FILE_NOT_FOUND, null, false);
-        }
-
-        try {
-            const result = await this.sendRequest(
-                {
-                    action: 'load_slice',
-                    path: filePath,
-                    variable: variableName,
-                    axis,
-                    index
-                },
-                { timeoutMs: 30000 }
-            );
-
-            if (!result.success) {
-                throw createError(
-                    result.error || 'Failed to load slice',
-                    ERROR_CODES.SLICE_ERROR,
-                    result,
-                    false
-                );
-            }
-
-            return result;
-        } catch (err) {
-            if (err && typeof err === 'object' && 'code' in err) {
-                throw err;
-            }
-            throw createError(
-                `Failed to load slice: ${err instanceof Error ? err.message : String(err)}`,
-                ERROR_CODES.SLICE_ERROR,
-                null,
-                true
-            );
-        }
+    async loadStats(file: string, variable: string, fingerprint: string, signal: AbortSignal) {
+        this.checkFile(file);
+        return this.read<{ success: boolean; statistics: MatStatistics }>(
+            { action: 'load_stats', path: file, variable, fingerprint },
+            { timeoutMs: 300000, signal }
+        );
     }
 
-    async saveFile(filePath: string, data: any): Promise<any> {
-        if (this.disposed) {
-            throw createError('PythonBridge has been disposed', ERROR_CODES.UNKNOWN, null, false);
-        }
-
-        try {
-            const result = await this.sendRequest({
-                action: 'save_file',
+    async loadSlice(
+        filePath: string,
+        variable: string,
+        axis: number,
+        index: number,
+        options: PlaneOptions & { fingerprint?: string } = {},
+        signal?: AbortSignal
+    ): Promise<SliceResult> {
+        this.checkFile(filePath);
+        return this.read(
+            {
+                action: 'load_slice',
                 path: filePath,
-                data: data
-            });
-            return result;
-        } catch (error) {
-            throw createError(
-                `Failed to save MAT file: ${error instanceof Error ? error.message : String(error)}`,
-                ERROR_CODES.UNKNOWN,
-                null,
-                false
-            );
-        }
+                variable,
+                axis,
+                index,
+                axes: options.axes,
+                indices: options.indices,
+                region: options.region,
+                stride: options.stride,
+                transform: options.transform,
+                precision: options.precision,
+                fingerprint: options.fingerprint
+            },
+            { timeoutMs: 60000, signal }
+        );
     }
 
-    async exportHdf5(filePath: string, variableName: string, destPath: string): Promise<any> {
-        if (this.disposed) {
-            throw createError('PythonBridge has been disposed', ERROR_CODES.UNKNOWN, null, false);
-        }
-
-        if (!fs.existsSync(filePath)) {
-            throw createError(`File not found: ${filePath}`, ERROR_CODES.FILE_NOT_FOUND, null, false);
-        }
-
-        try {
-            const result = await this.sendRequest({
-                action: 'export_hdf5',
-                path: filePath,
-                variable: variableName,
-                dest_path: destPath
-            });
-
-            if (!result.success) {
-                throw createError(
-                    result.error || 'Failed to export HDF5',
-                    ERROR_CODES.UNKNOWN,
-                    result,
-                    false
-                );
-            }
-
-            return result;
-        } catch (err) {
-            if (err && typeof err === 'object' && 'code' in err) {
-                throw err;
-            }
-            throw createError(
-                `Failed to export HDF5: ${err instanceof Error ? err.message : String(err)}`,
-                ERROR_CODES.UNKNOWN,
-                null,
-                true
-            );
-        }
+    async compareFiles(
+        path1: string,
+        path2: string,
+        options: CompareOptions = {},
+        signal?: AbortSignal
+    ): Promise<CompareResult> {
+        this.checkFile(path1);
+        this.checkFile(path2);
+        return this.read({ action: 'compare_files', path1, path2, ...options }, { timeoutMs: 300000, signal });
     }
 
-    async compareFiles(path1: string, path2: string): Promise<any> {
-        if (this.disposed) {
-            throw createError('PythonBridge has been disposed', ERROR_CODES.UNKNOWN, null, false);
-        }
-
-        if (!fs.existsSync(path1)) {
-            throw createError(`File not found: ${path1}`, ERROR_CODES.FILE_NOT_FOUND, null, false);
-        }
-
-        if (!fs.existsSync(path2)) {
-            throw createError(`File not found: ${path2}`, ERROR_CODES.FILE_NOT_FOUND, null, false);
-        }
-
-        try {
-            const result = await this.sendRequest({
-                action: 'compare_files',
-                path1,
-                path2
-            });
-
-            if (!result.success) {
-                throw createError(
-                    result.error || 'Failed to compare files',
-                    ERROR_CODES.UNKNOWN,
-                    result,
-                    false
-                );
-            }
-
-            return result;
-        } catch (err) {
-            if (err && typeof err === 'object' && 'code' in err) {
-                throw err;
-            }
-            throw createError(
-                `Failed to compare files: ${err instanceof Error ? err.message : String(err)}`,
-                ERROR_CODES.UNKNOWN,
-                null,
-                true
-            );
-        }
+    async saveFile(filePath: string, request: SaveRequest, signal?: AbortSignal): Promise<WriteResult> {
+        return this.sendRequest({ ...request, path: filePath, action: 'save_file' }, { signal });
     }
 
-    async exportXlsx(filePath: string, variableName: string, destPath: string): Promise<any> {
-        if (this.disposed) {
-            throw createError('PythonBridge has been disposed', ERROR_CODES.UNKNOWN, null, false);
-        }
-
-        if (!fs.existsSync(filePath)) {
-            throw createError(`File not found: ${filePath}`, ERROR_CODES.FILE_NOT_FOUND, null, false);
-        }
-
-        try {
-            const result = await this.sendRequest({
-                action: 'export_xlsx',
-                path: filePath,
-                variable: variableName,
-                dest_path: destPath
-            });
-
-            if (!result.success) {
-                throw createError(
-                    result.error || 'Failed to export XLSX',
-                    ERROR_CODES.UNKNOWN,
-                    result,
-                    false
-                );
-            }
-
-            return result;
-        } catch (err) {
-            if (err && typeof err === 'object' && 'code' in err) {
-                throw err;
-            }
-            throw createError(
-                `Failed to export XLSX: ${err instanceof Error ? err.message : String(err)}`,
-                ERROR_CODES.UNKNOWN,
-                null,
-                true
-            );
-        }
+    async exportData(request: Record<string, unknown>): Promise<WriteResult> {
+        return this.sendRequest({ ...request, action: 'export_data' });
     }
 
     async dispose(): Promise<void> {
-        // Send shutdown BEFORE setting disposed=true, otherwise sendRequest
-        // would reject immediately and the daemon would never receive it.
-        this.stopHeartbeat();
-        this.progressCallbacks.clear();
-
-        if (this.daemonProcess && this.daemonProcess.exitCode === null) {
-            try {
-                await this.sendRawRequest({ action: 'shutdown' });
-            } catch {
-                // shutdown request failed or timed out — fall through to kill
-            }
-            this.killProcess(this.daemonProcess);
-            this.daemonProcess = null;
+        if (this.disposed) {
+            return;
         }
-
-        // Now mark disposed and reject any straggling pending requests.
         this.disposed = true;
-        this.rejectAllPending('PythonBridge disposed');
-    }
-
-    /**
-     * Resolve the maximum allowed MAT file size in MB.
-     *
-     * Reads `matrixspy.maxFileSizeMB` (the canonical setting). For backward
-     * compatibility, if only the legacy `matrixspy.maxDataSize` is set to a
-     * non-default value, we honor it as MB. The result is clamped to
-     * [1, 4096] MB.
-     */
-    private getMaxFileSizeMB(): number {
-        const config = vscode.workspace.getConfiguration('matrixspy');
-        const primary = config.get<number>('maxFileSizeMB');
-        if (Number.isFinite(primary) && primary! >= 1) {
-            return Math.min(primary!, 4096);
+        this.stopHeartbeat();
+        const child = this.daemonProcess;
+        if (!child) {
+            return;
         }
-        // Fall back to legacy setting (treated as MB) if the user had
-        // customized it before the new setting existed.
-        const legacy = config.get<number>('maxDataSize');
-        if (Number.isFinite(legacy) && legacy! >= 1) {
-            return Math.min(legacy!, 4096);
+        this.rejectAllPending('MatrixSpy closed', false);
+        try {
+            const closed = new Promise<void>((resolve) => {
+                const timeout = setTimeout(resolve, 5000);
+                child.once('close', () => {
+                    clearTimeout(timeout);
+                    resolve();
+                });
+            });
+            this.notify({ action: 'shutdown' });
+            child.stdin?.end();
+            await closed;
+        } catch (error) {
+            console.warn(getUserMessage(error));
         }
-        return PythonBridge.MAX_FILE_SIZE_MB;
+        this.retire(child, 'MatrixSpy closed');
     }
 }
