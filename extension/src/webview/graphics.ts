@@ -52,7 +52,7 @@ export function graphics(
         plane.style.left = (dw - width) / 2 + 'px';
         plane.style.top = (dh - height) / 2 + 'px';
         plane.style.transform = 'rotate(' + rotation + 'deg) scale(' + xSign + ',' + ySign + ')';
-        el('canvasZoomReset').textContent = (scale ? '' : 'Fit · ') + Math.round(ratio * 100) + '%';
+        el('canvasZoomReset').textContent = Math.round(ratio * 100) + '%';
         return ratio;
     }
 
@@ -261,10 +261,11 @@ export function graphics(
         if (ctx) {
             for (let i = 0; i < 256; i++) {
                 ctx.fillStyle = 'rgb(' + colors.subarray(i * 3, i * 3 + 3).join(',') + ')';
-                ctx.fillRect(i, 0, 1, 1);
+                ctx.fillRect(0, 255 - i, 1, 1);
             }
         }
         el('low').textContent = fmt(range[0]);
+        el('mid').textContent = fmt(range[0] / 2 + range[1] / 2);
         el('high').textContent = fmt(range[1]);
     }
 

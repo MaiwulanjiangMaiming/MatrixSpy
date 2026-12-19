@@ -10,6 +10,8 @@ All notable changes to MatrixSpy will be documented in this file.
 
 ## [2.0.0] - 2026-12-18
 
+- 2026-12-19 rebuild: restore the 1.5.13 welcome screen, variable tree, preview cards, grid, image toolbar, settings drawer and comparison overview. Keep the 2.0 data and save paths. Expand Analysis for additional plane tools.
+
 - Save top-level MAT edits from a verified original snapshot. Detect external changes, validate staged data and restore backups.
 - Preserve MATLAB axes, native types, vector orientation, sparse counts and nonfinite values. Read v7.3 planes on demand.
 - Add arbitrary display axes, playback, native table values, centered transforms, ROI measurements and line profiles.

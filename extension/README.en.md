@@ -29,6 +29,10 @@ MatrixSpy 2.0 opens MATLAB files in VS Code. It reads v4, Level-5 files includin
 
 ## Inspect a variable
 
+Choose a variable in the classic Variables sidebar. Expand Analysis to use FFT, line profiles, window locking or 2D axis controls. Vectors open in Grid. Choose Chart for a line plot or press T for the orientation-preserving table.
+
+Cards describe the displayed plane. Percentiles use up to 65,536 finite samples, with estimated results labeled. Card values are rounded for display. Use the cursor or the table for the original value.
+
 Search by name or `type:complex`. Expand structs and cells. Cell indices follow MATLAB column-major order. Pick two axes and set the remaining coordinates using 1-based indices. Use arrow keys for frames, Space to play, T for the table, I for the image, +/− to zoom, 0 to fit and C to cycle palettes.
 
 Choose magnitude, phase, real or imaginary components. Inspect native values, draw a rectangular ROI or line profile, adjust the display range, or apply centered FFT/IFFT. Transforms operate on the full plane and allow up to 4,194,304 samples. Phase near zero magnitude can be unstable.

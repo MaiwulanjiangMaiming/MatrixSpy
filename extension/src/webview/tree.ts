@@ -56,6 +56,18 @@ export function variableTree(select: (name: string) => void, tr: (en: string, zh
                 : value?._type || meta?.dtype || (v === null ? 'null' : typeof v);
         return [dims, kind].filter(Boolean).join(' ');
     }
+    function iconFor(item: unknown, value?: MatVariable) {
+        if (typeof item === 'number' || typeof item === 'boolean') { return '🔢'; }
+        if (typeof item === 'string') { return '📝'; }
+        switch (value?._type) {
+            case 'complex': return '🔀';
+            case 'sparse': return '📊';
+            case 'cell': return '📦';
+            case 'ndarray': return ['📦', '📈', '📊', '🎲'][value.shape?.length ?? 0] || '📦';
+            case 'error': return '⚠️';
+            default: return value ? '📁' : '❓';
+        }
+    }
     function spark(v: MatVariable) {
         if (v._type !== 'ndarray' || v.shape?.length !== 1 || !Array.isArray(v.data) || v.complex) {
             return null;
@@ -63,7 +75,7 @@ export function variableTree(select: (name: string) => void, tr: (en: string, zh
         const canvas = document.createElement('canvas');
         canvas.width = 76;
         canvas.height = 32;
-        canvas.className = 'spark';
+        canvas.className = 'sidebar-tree-shape';
         const ctx = canvas.getContext('2d');
         if (!ctx) {
             return null;
@@ -122,14 +134,16 @@ export function variableTree(select: (name: string) => void, tr: (en: string, zh
                     const row = document.createElement('div');
                     row.setAttribute('role', 'treeitem');
                     row.setAttribute('aria-selected', String(path === selected));
-                    row.className = 'treeRow' + (path === selected ? ' selected' : '');
-                    row.style.paddingLeft = Math.min(depth, 6) * 12 + 'px';
+                    row.className = 'sidebar-tree-item' + (path === selected ? ' active' : '');
+                    row.dataset.path = path;
+                    row.style.setProperty('--indent', Math.min(depth, 6) * 12 + 'px');
                     const fold = document.createElement('button');
-                    fold.className = 'fold';
+                    fold.className = 'sidebar-tree-toggle';
                     if (expandable) {
                         fold.setAttribute('aria-label', tr('Expand ', '展开 ') + path);
                         row.setAttribute('aria-expanded', String(expanded.has(path)));
-                        fold.textContent = expanded.has(path) ? '▾' : '▸';
+                        fold.textContent = '▶';
+                        fold.classList.toggle('expanded', expanded.has(path));
                         fold.onclick = () => {
                             if (expanded.has(path)) {
                                 expanded.delete(path);
@@ -140,17 +154,34 @@ export function variableTree(select: (name: string) => void, tr: (en: string, zh
                         };
                     } else {
                         fold.disabled = true;
+                        fold.classList.add('empty');
                     }
                     const button = document.createElement('button');
                     button.className = 'leaf';
-                    button.dataset.path = path;
                     button.title = path + '  ' + desc;
                     button.onclick = () => select(path);
-                    const name = document.createElement('span'),
-                        caption = document.createElement('small');
-                    name.textContent = query ? path : k;
-                    caption.textContent = desc;
-                    button.append(name);
+                    const icon = document.createElement('span'),
+                        name = document.createElement('span'),
+                        caption = document.createElement('span');
+                    icon.className = 'sidebar-tree-icon';
+                    icon.setAttribute('aria-hidden', 'true');
+                    icon.textContent = iconFor(item, value);
+                    name.className = 'sidebar-tree-name';
+                    const label = query ? path : k;
+                    const pos = query ? label.toLowerCase().indexOf(query) : -1;
+                    if (pos >= 0) {
+                        const mark = document.createElement('mark');
+                        mark.textContent = label.slice(pos, pos + query.length);
+                        name.append(label.slice(0, pos), mark, label.slice(pos + query.length));
+                    } else {
+                        name.textContent = label;
+                    }
+                    caption.className = 'sidebar-tree-type';
+                    caption.textContent = value?._type === 'ndarray'
+                        ? (value.original_shape || value.shape || []).join('×') || desc
+                        : value ? desc : typeof item;
+                    button.setAttribute('aria-label', path + '  ' + desc);
+                    button.append(icon, name);
                     const chart = value && count < 120 ? spark(value) : null;
                     if (chart) {
                         button.append(chart);
@@ -173,6 +204,7 @@ export function variableTree(select: (name: string) => void, tr: (en: string, zh
         if (count === limit) {
             const next = document.createElement('button');
             next.textContent = tr('Show more', '显示更多');
+            next.className = 'load-more-btn';
             next.onclick = () => {
                 limit += 300;
                 render();
@@ -206,7 +238,7 @@ export function variableTree(select: (name: string) => void, tr: (en: string, zh
         const value = resolve(path);
         el('type').textContent = describe(value, path);
         render();
-        el('sidebarContent').querySelector('.selected')?.scrollIntoView?.({ block: 'nearest' });
+        el('sidebarContent').querySelector('.active')?.scrollIntoView?.({ block: 'nearest' });
     }
     function load(file: ParserResult) {
         result = file;

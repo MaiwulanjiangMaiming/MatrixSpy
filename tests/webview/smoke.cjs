@@ -38,7 +38,7 @@ async function nativeTable(page, v) {
         assert.equal(await text('name'),variable.split('.').pop());
         if (numeric) { await page.locator('#frame').waitFor(); }
     };
-    await page.locator('#preview').waitFor();
+    await page.locator('#welcome').waitFor();
     await select(v === 4 ? 'plane' : 'vol');
     await page.locator('#tableTab').click();
     if (v === 4) {
@@ -137,6 +137,10 @@ async function run() {
                 const root = document.documentElement;
                 for (const [name,value] of Object.entries({
                     'font-size':'13px','font-family':'-apple-system,sans-serif','editor-font-family':'monospace',
+                    'sideBar-background':'#17202c','editor-foreground':'#e4edf6','foreground':'#e4edf6',
+                    'editor-inactiveSelectionBackground':'#223040','editorWidget-background':'#17202c',
+                    'list-hoverBackground':'#23334a','textLink-foreground':'#78ccff',
+                    'editorWarning-foreground':'#ef9a3c','testing-iconPassed':'#4ec9b0',
                     'panel-border':'#334458','descriptionForeground':'#a4b4c7','input-foreground':'#e4edf6',
                     'editor-background':'#111821','input-background':'#17202c','button-background':'#126597',
                     'button-foreground':'white','button-secondaryBackground':'#23334a','button-secondaryForeground':'#e4edf6'
@@ -161,12 +165,34 @@ async function run() {
             await page.waitForFunction(name=>document.getElementById('name').textContent===name,variableName);
             await read();
         };
+        await page.locator('#welcome').waitFor();
+        await page.locator('#settingsBtn').click();
+        await page.locator('#themeLight').click();
+        assert.equal(await page.locator('body').evaluate(b=>b.classList.contains('theme-light')),true);
+        await page.locator('#themeDark').click();
+        await page.locator('#themeAuto').click();
+        await page.locator('#closeSettingsBtn').click();
+        await page.locator('[data-path="signal"] .leaf').click();
         await read();
+        assert.equal(await page.locator('.stat-item').count(),9);
+        assert.equal(await page.locator('#advanced').isVisible(),false);
         await inspectWidth();
+        const classic = await page.locator('.stat-value').first().evaluate(e=>({
+            side: document.getElementById('sidebar').clientWidth,
+            font: getComputedStyle(e).fontSize,
+            cards: e.closest('.stat-item').getBoundingClientRect().y,
+            tabs: document.getElementById('tabs').getBoundingClientRect().y
+        }));
+        assert.equal(classic.side,279);
+        assert.equal(classic.font,'18px');
+        assert(classic.cards < classic.tabs);
         await snapshot(page,'portrait');
-        const box = await page.locator('#imageCanvas').boundingBox();
+        await page.locator('#more').click();
         async function drag(tool) {
             await page.locator(tool).click();
+            const image = page.locator('#imageCanvas');
+            await image.evaluate(el=>el.scrollIntoView({block:'center'}));
+            const box = await image.boundingBox();
             await page.mouse.move(box.x+box.width*32.5/128,box.y+box.height*24.5/96);
             await page.mouse.down();
             await page.mouse.move(box.x+box.width*102.5/128,box.y+box.height*57.5/96,{steps:5});
@@ -187,7 +213,7 @@ async function run() {
         await page.locator('#log').click();
         await page.locator('#colormapSelect').selectOption('viridis');
         await snapshot(page,'kspace');
-        await page.locator('#mode').selectOption('phase');
+        await page.locator('#mode button[value=phase]').click();
         await read();
         await page.locator('#rowAxis').selectOption('2');
         await read();
@@ -215,7 +241,7 @@ async function run() {
         await page.waitForFunction(()=>document.querySelector('tbody tr:last-child th')?.textContent==='640');
         await select('uint');
         assert.equal(await page.locator('tbody td').first().textContent(),'9007199254740993');
-        await page.locator('#valueSearchBtn').click();
+        await page.locator('#find').click();
         await page.fill('#vsInput','==9007199254740994');
         await page.locator('#vsGoBtn').click();
         assert.equal(await page.locator('#vsResults button').textContent(),'(1, 2)');
@@ -226,6 +252,9 @@ async function run() {
 
         const compare = await newPage(compareHtml(true));
         const plots = compare.locator('#plots');
+        await plots.waitFor();
+        assert((await compare.locator('.summary-card').count())>=4);
+        await compare.locator('#comparisonRows button').first().click();
         await plots.waitFor();
         await compare.locator('#maximum').click();
         await plots.waitFor();

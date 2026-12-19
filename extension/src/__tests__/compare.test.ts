@@ -65,6 +65,11 @@ test('the actual comparison Webview links 3D coordinates and drops old frames', 
             }
         });
         expect(el('names').querySelector('img')).toBeNull();
+        expect(el('totals').querySelectorAll('.summary-card')).toHaveLength(4);
+        expect(el('totals').querySelector('.modified .count')?.textContent).toBe('1');
+        expect(el('comparisonRows').querySelector('td')?.textContent).toBe('echo');
+        expect(el('comparisonRows').querySelector('.badge')?.textContent).toBeTruthy();
+        expect(el('loadRows').hidden).toBe(true);
         expect(messages[1]).toMatchObject({ command: 'pair', indices: [0, 0, 0] });
         el('maximum').click();
         expect(messages[2]).toMatchObject({ indices: [1, 1, 1], axes: [0, 1] });

@@ -199,6 +199,64 @@ function compareClient(
         selector.value = String(zoom);
         dimensions();
     };
+    function overview(groups: string[][]) {
+        const totals = el('totals');
+        const rows = el('comparisonRows') as HTMLTableSectionElement;
+        const classes = ['modified', 'deleted', 'added', 'unchanged', 'unsupported', 'failed'];
+        totals.replaceChildren();
+        rows.replaceChildren();
+        for (const i of [2, 1, 0, 3, 4, 5]) {
+            if (i >= 4 && !groups[i].length) {
+                continue;
+            }
+            const card = document.createElement('div'), count = document.createElement('div');
+            card.className = 'summary-card ' + classes[i];
+            count.className = 'count';
+            count.textContent = String(groups[i].length);
+            card.append(count, icons[i]);
+            totals.append(card);
+        }
+        let group = 0, index = 0;
+        function nextPage() {
+            let remaining = 100;
+            while (group < groups.length && remaining > 0) {
+                if (index >= groups[group].length) {
+                    group++;
+                    index = 0;
+                    continue;
+                }
+                const name = groups[group][index++];
+                const d = Object.prototype.hasOwnProperty.call(summary.diff_details, name)
+                    ? summary.diff_details[name] : undefined;
+                const row = rows.insertRow();
+                row.insertCell().textContent = name;
+                const badge = document.createElement('span');
+                badge.className = 'badge ' + classes[group];
+                badge.textContent = icons[group];
+                row.insertCell().append(badge);
+                row.insertCell().textContent = d?.note || (d?.mismatch_count !== undefined
+                    ? tr('Outside tolerance ', '超差 ') + d.mismatch_count + ' · max |Δ| ' + number(d.diff_abs_max)
+                    : icons[group]);
+                const action = row.insertCell();
+                if (d?.mismatch_count !== undefined && d.shape?.every(n => n > 0)) {
+                    const button = document.createElement('button');
+                    button.textContent = tr('View Diff', '查看差异');
+                    button.onclick = () => {
+                        select.value = name;
+                        choose();
+                        el('details').scrollIntoView?.({ block: 'start' });
+                    };
+                    action.append(button);
+                } else {
+                    action.textContent = '—';
+                }
+                remaining--;
+            }
+            el('loadRows').hidden = rows.rows.length === select.options.length;
+        }
+        el('loadRows').onclick = nextPage;
+        nextPage();
+    }
     function choose() {
         clear();
         detail = Object.prototype.hasOwnProperty.call(summary.diff_details, select.value)
@@ -384,11 +442,11 @@ function compareClient(
                     summary.failed
                 ];
                 label('names', 'A  ' + m.names[0] + '     ↔     B  ' + m.names[1]);
-                label('totals', groups.map((group, i) => icons[i] + ' ' + group.length).join('   ·   '));
                 select.replaceChildren();
                 groups.forEach((group, i) =>
                     group.forEach((name) => select.add(new Option(icons[i] + '   ·   ' + name, name)))
                 );
+                overview(groups);
                 el('results').hidden = false;
                 choose();
             } else {
@@ -425,6 +483,19 @@ export function compareHtml(zh: boolean) {
 *{box-sizing:border-box}[hidden]{display:none!important}
 body{padding:20px;max-width:1550px;margin:auto;font:var(--vscode-font-size) var(--vscode-font-family);line-height:1.6}
 h2{font-size:1.45em;letter-spacing:-.02em;margin:0 0 8px}
+#totals{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0}
+.summary-card{flex:1 0 88px;padding:12px;text-align:center;background:var(--vscode-editorWidget-background,var(--vscode-input-background));border:1px solid var(--vscode-panel-border);border-radius:8px;font-size:.9em;color:var(--vscode-descriptionForeground)}
+.added{--status:#4ec9b0}.deleted,.failed{--status:#f44747}.modified{--status:#dcdcaa}
+.unchanged{--status:var(--vscode-descriptionForeground)}.unsupported{--status:var(--vscode-editorWarning-foreground,#e79942)}
+body.vscode-light .added{--status:#157450}body.vscode-light .modified{--status:#805909}
+.count{font-size:1.8em;font-weight:700;color:var(--status)}
+.badge{background:color-mix(in srgb,var(--status) 16%,transparent);color:var(--status);padding:3px 7px;border-radius:5px;white-space:nowrap}
+.summary-table{max-height:28vh;overflow:auto}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:.92em}
+th,td{padding:6px 9px;border-bottom:1px solid var(--vscode-panel-border);overflow-wrap:anywhere}
+th{position:sticky;top:0;background:var(--vscode-editorWidget-background,var(--vscode-input-background))}
+tr:hover{background:var(--vscode-list-hoverBackground)}
+td button{white-space:nowrap}
 .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0}
 button,input,select{font:inherit;padding:4px 7px;color:var(--vscode-input-foreground);background:var(--vscode-input-background);border:1px solid var(--vscode-panel-border);border-radius:4px;max-width:100%}
 button{cursor:pointer;background:var(--vscode-button-secondaryBackground);color:var(--vscode-button-secondaryForeground)}
@@ -448,7 +519,10 @@ canvas{image-rendering:pixelated;display:block;width:100%;cursor:crosshair}
 <label><input id="nan" type="checkbox" checked> NaN = NaN</label>
 <button id="run">${t('Compare', '重新比较')}</button></div>
 <small>${t('Outside tolerance', '超差条件')}   |B − A| &gt; atol + rtol × |A|   ·   ${t('Index starts at 1', '索引从 1 开始')}</small>
-<section id="results" hidden><div id="totals"></div>
+<section id="results" hidden><div class="summary" id="totals"></div>
+<div class="summary-table"><table><thead><tr>
+<th>${t('Variable', '变量')}</th><th>${t('Status', '状态')}</th><th>${t('Details', '详情')}</th><th>${t('Action', '操作')}</th>
+</tr></thead><tbody id="comparisonRows"></tbody></table><button id="loadRows" hidden>${t('Load more', '显示更多')}</button></div>
 <div class="row"><select id="variables" aria-label="Variables"></select></div><div id="details"></div>
 <div id="view" hidden><div class="row" id="dimensions"></div>
 <div class="row"><button id="maximum">${t('Go to maximum', '定位最大差异')}</button><button id="invalid">${t('Nonfinite mismatch', '定位非有限值差异')}</button>

@@ -15,6 +15,7 @@ import type {
     paint,
     planeTools
 } from './plane';
+import type { classicView } from './classic';
 import type { graphics } from './graphics';
 import type { variableTree } from './tree';
 import type { planeTransport } from './transport';
@@ -24,6 +25,7 @@ interface Preferences {
     path?: string;
     view?: ViewState;
     table?: boolean;
+    vectorChart?: boolean;
     collapsed?: boolean;
     locked?: boolean;
     animate?: number;
@@ -43,6 +45,7 @@ export function startViewer(
     makeGraphics: typeof graphics,
     makeTree: typeof variableTree,
     transport: typeof planeTransport,
+    makeClassic: typeof classicView,
     palettes: Record<string, number[][]>,
     version: string
 ) {
@@ -78,9 +81,7 @@ export function startViewer(
     const savedState = vscode.getState();
     // Older versions also wrote JSON strings. Do not retain obsolete payloads.
     const prefs: Preferences = savedState && typeof savedState === 'object' ? savedState : {};
-    if (zh) {
-        input('sidebarSearch').placeholder = '筛选 · type:complex';
-    }
+    const classic = makeClassic();
     const tools = makeTools(),
         tree = makeTree(select, tr);
     const graph = makeGraphics(tools, rasterize, inspect, measure, menu);
@@ -118,7 +119,7 @@ export function startViewer(
     let rowOffset = 0,
         colOffset = 0,
         filtered: Cell[] = [];
-    const narrow = () => window.innerWidth <= 830;
+    const narrow = () => window.innerWidth <= 640;
     const isVector = () => shape.length === 2 && shape.includes(1);
     const complex = () => !!value.complex || /^complex/.test(value.dtype || '') || transform !== 'none';
     const view = (): ViewState => ({
@@ -150,14 +151,18 @@ export function startViewer(
 
     function setSidebar(open: boolean) {
         el('sidebar').hidden = !open;
-        el('sidebarToggle').setAttribute('aria-expanded', String(open));
+        el('headerToggle').setAttribute('aria-expanded', String(open));
         if (!narrow()) {
             prefs.collapsed = !open;
             vscode.setState(prefs);
         }
     }
     setSidebar(!prefs.collapsed && !narrow());
-    on('sidebarToggle', () => setSidebar(el('sidebar').hidden));
+    on('headerToggle', () => setSidebar(el('sidebar').hidden));
+    on('sidebarToggle', () => {
+        setSidebar(false);
+        el('headerToggle').focus();
+    });
     el('mainContent').addEventListener('pointerdown', () => {
         if (narrow()) {
             setSidebar(false);
@@ -176,11 +181,25 @@ export function startViewer(
         details.replaceChildren();
         const obj = tree.obj(raw);
         if (!obj) {
-            const scalar = document.createElement('h2');
+            const scalar = document.createElement('div');
+            scalar.className = typeof raw === 'number' ? 'scalar-value' : 'string-value';
             scalar.textContent = typeof raw === 'string' && !value.dtype ? JSON.stringify(raw) : String(raw);
             details.append(scalar);
         } else if (obj._type === 'complex') {
-            details.textContent = tr('Real ', '实部 ') + obj.real + '    ' + tr('Imaginary ', '虚部 ') + obj.imag;
+            const group = document.createElement('div');
+            group.className = 'complex-view';
+            for (const [label, n] of [['Real', String(obj.real)], ['Imaginary', String(obj.imag) + 'i']]) {
+                const part = document.createElement('div'), name = document.createElement('div'),
+                    content = document.createElement('div');
+                part.className = 'complex-part';
+                name.className = 'complex-label';
+                content.className = 'complex-value';
+                name.textContent = label;
+                content.textContent = n;
+                part.append(name, content);
+                group.append(part);
+            }
+            details.append(group);
         } else if (obj._type === 'sparse') {
             details.textContent =
                 tr('Nonzero entries ', '非零元素 ') +
@@ -214,7 +233,21 @@ export function startViewer(
             details.append(tr('Fields and elements ', '字段与元素 ') + children.length + '\n');
             for (const [key, child] of children.slice(0, 100)) {
                 const path = selected + '.' + key;
-                details.append(button(key + '  ·  ' + tree.describe(child, path), () => select(path)));
+                const field = button('', () => select(path));
+                const name = document.createElement('span'), meta = document.createElement('span');
+                field.className = 'struct-field';
+                name.className = 'struct-field-name';
+                name.textContent = key;
+                meta.className = 'struct-field-meta';
+                meta.textContent = tree.describe(child, path);
+                field.append(name, meta);
+                if (typeof child === 'number' || typeof child === 'string' || typeof child === 'boolean') {
+                    const preview = document.createElement('span');
+                    preview.className = 'struct-field-value';
+                    preview.textContent = String(child).slice(0, 100);
+                    field.append(preview);
+                }
+                details.append(field);
             }
             if (children.length > 100) {
                 details.append(tr('More in Variables…', '更多条目见变量栏…'));
@@ -240,9 +273,11 @@ export function startViewer(
         if (narrow()) {
             setSidebar(false);
         }
+        el('welcome').hidden = true;
         el('notice').hidden = true;
         el('preview').hidden = false;
         el('mainContent').scrollTop = 0;
+        el('preview').querySelector('.preview-content')!.scrollTop = 0;
         el('search').hidden = true;
         input('vsInput').value = '';
         el('whole').hidden = true;
@@ -251,14 +286,7 @@ export function startViewer(
         delete attributes.data;
         txt('metadata', JSON.stringify(attributes, null, 2));
         el('source').hidden = Object.keys(attributes).length === 0;
-        txt(
-            'size',
-            typeof value.memory_mb === 'number'
-                ? value.memory_mb < 0.01
-                    ? Math.round(value.memory_mb * 1e6) + ' B'
-                    : value.memory_mb.toFixed(2) + ' MB'
-                : ''
-        );
+        classic.metadata(value, raw, value.original_shape || value.shape || []);
         showDetails(raw);
         shape = [];
         const saved = restore?.view;
@@ -314,15 +342,29 @@ export function startViewer(
         el('whole').hidden = false;
         input('wholeBtn').disabled = false;
         input('transform').value = transform;
-        input('mode').value = mode;
+        reflectMode();
         pressed('log', log);
+        setAxesVisible(!isVector() && (shape.length > 2 || axes[0] !== 0));
         dimensions();
         request();
     }
 
+    function setAxesVisible(open: boolean) {
+        el('dimensions').hidden = !open;
+        el('axesBtn').setAttribute('aria-expanded', String(open));
+    }
+    on('axesBtn', () => setAxesVisible(el('dimensions').hidden));
+    on('more', () => {
+        const open = el('advanced').hidden;
+        el('advanced').hidden = !open;
+        el('more').setAttribute('aria-expanded', String(open));
+        txt('more', (open ? '▾ ' : '▸ ') + tr('Analysis', '分析工具'));
+    });
+    txt('more', '▸ ' + tr('Analysis', '分析工具'));
     function dimensions() {
         const axisLabel = (d: number) => 'D' + (d + 1) + ' · ' + shape[d];
-        el('dimensions').hidden = isVector();
+        el('axesBtn').hidden = isVector() || shape.length !== 2;
+        pressed('axesBtn', axes[0] !== 0);
         for (const [i, id] of ['rowAxis', 'colAxis'].entries()) {
             el(id).replaceChildren();
             shape.forEach((_, d) => option(id, axisLabel(d), String(d)));
@@ -439,9 +481,14 @@ export function startViewer(
         samples = new Float64Array(0);
         graph.clear(reset);
         el('frame').hidden = true;
+        // Keep the slider still while changing frames, without showing stale statistics.
+        el('summary').setAttribute('aria-busy', 'true');
+        if (reset) {
+            el('summary').hidden = el('tools').hidden = true;
+        }
         el('frameStatus').hidden = true;
         el('context').hidden = true;
-        for (const id of ['context', 'table', 'chart', 'measurement']) {
+        for (const id of ['context', 'table', 'chart', 'vector', 'measurement']) {
             el(id).replaceChildren();
         }
         if (dialog('histDialog').open) {
@@ -457,6 +504,7 @@ export function startViewer(
         stop();
         resetFrame();
         el('frameStatus').hidden = false;
+        el('summary').hidden = el('tools').hidden = true;
         el('frameStatus').classList.add('error');
         txt('frameHint', message);
         el('retry').hidden = false;
@@ -492,7 +540,7 @@ export function startViewer(
         if (!complex()) {
             mode = 'real';
         }
-        input('mode').value = mode;
+        reflectMode();
         el('frameStatus').hidden = false;
         el('frameStatus').classList.remove('error');
         txt('frameHint', tr('Loading plane…', '正在读取平面…'));
@@ -585,6 +633,12 @@ export function startViewer(
         }
     }
 
+    function plotDistribution() {
+        graph.histogram('histogram', 'histStatus', samples, stats.min, stats.max, 64, false);
+        if (stats.count) {
+            txt('histStatus', stats.min.toFixed(4) + '  –  ' + stats.max.toFixed(4));
+        }
+    }
     function display() {
         if (!plane || !spec) {
             return;
@@ -611,7 +665,8 @@ export function startViewer(
         input('windowLevel').value = String((1000 * ((windowRange[0] + windowRange[1]) / 2 - span[0])) / width);
         input('windowWidth').value = String((1000 * (windowRange[1] - windowRange[0])) / width);
         pressed('lock', locked);
-        const modeLabel = (el('mode') as HTMLSelectElement).selectedOptions[0]?.text || mode;
+        classic.windowLabels();
+        const modeLabel = el('mode').querySelector('.active')?.textContent || mode;
         const scope = region
             ? tr('Tile', '当前区域')
             : spec.stride > 1
@@ -628,29 +683,10 @@ export function startViewer(
                 (log ? ' · log1p |x|' : '') +
                 (preciseWarning ? tr(' · Approx. plot/stats, exact table', ' · 统计与图像近似，表格精确') : '')
         );
-        const metrics = el('stats');
-        metrics.replaceChildren();
-        for (const [key, n] of Object.entries({
-            [tr('Min', '最小值')]: stats.min,
-            [tr('Max', '最大值')]: stats.max,
-            [tr('Mean', '均值')]: stats.mean,
-            [tr('Std', '标准差')]: stats.std,
-            NaN: stats.nan,
-            Inf: stats.inf
-        })) {
-            const card = document.createElement('div'),
-                title = document.createElement('span'),
-                val = document.createElement('b');
-            card.className = 'metric';
-            title.textContent = key;
-            const valid = Number.isFinite(n) && (stats.count || ['NaN', 'Inf'].includes(key));
-            const shorter = n !== 0 && (Math.abs(n) < 1e-4 || Math.abs(n) >= 1e7);
-            val.textContent = valid ? (shorter ? n.toExponential(3) : String(Number(n.toPrecision(6)))) : '—';
-            val.title = valid ? String(n) : '—';
-            card.append(title, val);
-            metrics.append(card);
-        }
-        graph.histogram('histogram', 'histStatus', samples, stats.min, stats.max, 64, false);
+        el('summary').hidden = false;
+        el('summary').setAttribute('aria-busy', 'false');
+        classic.statistics(samples, stats, value.memory_mb);
+        plotDistribution();
         if (!el('search').hidden) {
             search(false);
         }
@@ -663,16 +699,32 @@ export function startViewer(
             return;
         }
         const vector = isVector(),
+            grid = vector && !table && !prefs.vectorChart,
             image = !table && !vector;
-        el('viewer').hidden = el('imageTools').hidden = el('legend').hidden = !image;
+        el('viewer').hidden = el('tools').hidden = el('image').hidden = !image;
+        el('find').hidden = image;
+        el('lineBtn').hidden = el('auto').hidden = el('lock').hidden = !image;
         el('table').hidden = !table;
-        el('chart').hidden = table || !vector;
-        txt('imageTab', vector ? tr('Chart', '折线图') : tr('Image', '图像'));
-        txt('tableTab', vector ? tr('Grid', '网格') : tr('Table', '表格'));
-        pressed('imageTab', !table);
+        el('chart').hidden = table || !vector || grid;
+        el('gridTab').hidden = !vector;
+        el('gridTab').classList.toggle('active', grid);
+        pressed('gridTab', grid);
+        el('vector').hidden = !grid;
+        txt('imageTab', vector ? 'Chart' : 'Image');
+        el('imageTab').classList.toggle('active', !table && !grid);
+        // The original vector view has Grid and Chart. The exact row/column
+        // table is also available from Analysis and through the T shortcut.
+        const tableParent = el(vector && !table ? 'advanced' : 'tabs');
+        if (el('tableTab').parentElement !== tableParent) {
+            tableParent.insertBefore(el('tableTab'), tableParent === el('tabs') ? el('imageTab') : null);
+        }
+        el('tableTab').classList.toggle('active', table);
+        pressed('imageTab', !table && !grid);
         pressed('tableTab', table);
         if (table) {
             drawTable();
+        } else if (grid) {
+            drawVector();
         } else if (vector) {
             el('chart').replaceChildren();
             graph.profile(el('chart'), samples, (i) => (plane?.rows === 1 ? { r: 0, c: i } : { r: i, c: 0 }));
@@ -683,6 +735,42 @@ export function startViewer(
             pinned || { r: rowOffset < plane.rows ? rowOffset : 0, c: colOffset < plane.cols ? colOffset : 0 },
             false
         );
+    }
+
+    function drawVector() {
+        const p = plane!;
+        const host = el('vector');
+        const grid = document.createElement('div');
+        grid.className = 'vector-grid';
+        const more = button('', append);
+        more.className = 'load-more-btn';
+        const hits = new Set(filtered.map((point) => point.r * p.cols + point.c));
+        let shown = 0;
+        function append() {
+            const end = Math.min(samples.length, shown + 50);
+            for (; shown < end; shown++) {
+                const point = p.rows === 1 ? { r: 0, c: shown } : { r: shown, c: 0 };
+                const cell = button('', () => inspect(point, true));
+                const index = document.createElement('div');
+                index.className = 'vector-index';
+                index.textContent = '[' + coords(point).slice(1, -1) + ']';
+                cell.className = 'vector-item';
+                cell.classList.toggle('hit', hits.has(shown));
+                cell.title = valueText(point);
+                const channel = tools.channel(p, shown, mode, log);
+                const text = typeof channel === 'number' && Number.isFinite(channel) && !Number.isInteger(channel)
+                    ? (Math.abs(channel) < 1e-4 ? channel.toExponential(3) : channel.toFixed(4))
+                    : tools.text(channel);
+                cell.append(index, text);
+                cell.onmouseenter = () => inspect(point, false);
+                cell.oncontextmenu = event => menu(event, point);
+                grid.append(cell);
+            }
+            more.hidden = shown >= samples.length;
+            more.textContent = 'Load more (showing ' + shown + '/' + samples.length + ')';
+        }
+        host.replaceChildren(grid, more);
+        append();
     }
 
     function renderImage() {
@@ -698,17 +786,34 @@ export function startViewer(
         renderView();
         sync();
     }
-    on('imageTab', () => setTable(false));
+    on('imageTab', () => {
+        if (isVector()) { prefs.vectorChart = true; }
+        setTable(false);
+    });
+    on('gridTab', () => {
+        prefs.vectorChart = false;
+        setTable(false);
+    });
     on('tableTab', () => setTable(true));
     function component() {
         locked = false;
         graph.setTool('');
         display();
     }
-    input('mode').onchange = () => {
-        mode = input('mode').value as Mode;
-        component();
-    };
+    const modes = Array.from(el('mode').querySelectorAll('button'));
+    function reflectMode() {
+        for (const choice of modes) {
+            choice.classList.toggle('active', choice.value === mode);
+            choice.setAttribute('aria-pressed', String(choice.value === mode));
+        }
+    }
+    for (const choice of modes) {
+        choice.onclick = () => {
+            mode = choice.value as Mode;
+            reflectMode();
+            component();
+        };
+    }
     on('log', () => {
         log = !log;
         pressed('log', log);
@@ -733,6 +838,7 @@ export function startViewer(
         const center = span[0] + Number(input('windowLevel').value) * unit;
         const half = (Number(input('windowWidth').value) * unit) / 2;
         windowRange = [center - half, center + half];
+        classic.windowLabels();
         renderImage();
         sync();
     };
@@ -1108,6 +1214,8 @@ export function startViewer(
         graph.highlight(filtered);
         if (table && redraw) {
             drawTable();
+        } else if (redraw && isVector() && !prefs.vectorChart) {
+            drawVector();
         }
     }
     function toggleSearch() {
@@ -1121,6 +1229,7 @@ export function startViewer(
     }
     on('vsCloseBtn', toggleSearch);
     on('valueSearchBtn', toggleSearch);
+    on('find', toggleSearch);
     on('vsGoBtn', search);
     input('vsInput').onkeydown = (e) => {
         if (e.key === 'Enter') {
@@ -1192,14 +1301,34 @@ export function startViewer(
     }
 
     txt('version', version);
-    input('theme').value = prefs.theme || 'auto';
-    document.body.dataset.theme = input('theme').value;
-    input('theme').onchange = () => {
-        prefs.theme = document.body.dataset.theme = input('theme').value;
-        vscode.setState(prefs);
-    };
+    const themes = Array.from(el('settings').querySelectorAll<HTMLButtonElement>('.theme-option'));
+    function applyTheme(theme: string) {
+        document.body.classList.toggle('theme-light', theme === 'light');
+        document.body.classList.toggle('theme-dark', theme === 'dark');
+        for (const choice of themes) {
+            choice.classList.toggle('active', choice.dataset.theme === theme);
+            choice.setAttribute('aria-pressed', String(choice.dataset.theme === theme));
+        }
+    }
+    applyTheme(prefs.theme || 'auto');
+    for (const choice of themes) {
+        choice.onclick = () => {
+            prefs.theme = choice.dataset.theme || 'auto';
+            applyTheme(prefs.theme);
+            vscode.setState(prefs);
+            if (plane) {
+                renderView();
+                plotDistribution();
+            }
+        };
+    }
     on('settingsBtn', () => dialog('settings').showModal());
     on('closeSettingsBtn', () => dialog('settings').close());
+    dialog('settings').onclick = event => {
+        if (event.clientX < dialog('settings').getBoundingClientRect().left) {
+            dialog('settings').close();
+        }
+    };
     const repo = 'https://github.com/MaiwulanjiangMaiming/MatrixSpy';
     for (const [id, url] of Object.entries({
         githubLink: repo,
@@ -1207,11 +1336,15 @@ export function startViewer(
         feedbackLink: repo + '/issues',
         contactLink: 'https://mail.google.com/mail/?view=cm&fs=1&to=mawlan.momin@gmail.com&su=MatrixSpy%20Feedback'
     })) {
-        on(id, () => send({ command: 'openExternal', url }));
+        el(id).onclick = event => {
+            event.preventDefault();
+            send({ command: 'openExternal', url });
+        };
     }
     on('exportBtn', () => {
         stop();
-        send({ command: 'exportData', revision, view: shape.length ? view() : { variableName: selected } });
+        const selection = selected ? (shape.length ? view() : { variableName: selected }) : undefined;
+        send({ command: 'exportData', revision, view: selection });
     });
 
     document.addEventListener('keydown', (e) => {
@@ -1287,7 +1420,10 @@ export function startViewer(
     function notice(title: string, message = '', progress = false, retryable = false) {
         stop();
         resetFrame(true);
+        el('welcome').hidden = true;
         el('notice').hidden = false;
+        el('notice').classList.toggle('error', retryable);
+        el('notice').querySelector('.success-icon')!.textContent = retryable ? '⚠️' : '⏳';
         el('preview').hidden = true;
         el('retryFile').hidden = !retryable;
         input('exportBtn').disabled = true;
@@ -1314,8 +1450,7 @@ export function startViewer(
         stop();
         scheduler.clear();
         tree.load(file);
-        const name = (file.file_path || '').split(/[\\/]/).pop();
-        txt('fileInfo', [name, file.version].filter(Boolean).join(' · '));
+        txt('fileInfo', [file.version, file.file_path].filter(Boolean).join(' · '));
         el('fileInfo').title = file.file_path || '';
         colors = new Map(Object.entries(palettes));
         for (const [key, points] of Object.entries(m.customColormaps || {})) {
@@ -1342,8 +1477,17 @@ export function startViewer(
             keys[0];
         if (saved && prefs.view) {
             select(prefs.view.variableName, prefs);
-        } else if (first) {
+        } else if (first && prefs.path === file.file_path && prefs.view) {
+            // After a rename/delete the old selection may no longer exist.
             select(first);
+        } else if (first) {
+            notice('');
+            el('notice').hidden = true;
+            el('welcome').hidden = false;
+            input('exportBtn').disabled = false;
+            if (narrow()) {
+                setSidebar(true);
+            }
         } else {
             notice(tr('No variables', '没有变量'));
             input('exportBtn').disabled = true;

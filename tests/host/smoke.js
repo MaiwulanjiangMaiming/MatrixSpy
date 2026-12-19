@@ -47,6 +47,10 @@ exports.run = async function run() {
             'Viewer failed to open'
         );
         output.openTab = tab().input.viewType;
+        // The classic welcome screen waits for an explicit selection from either tree.
+        await waitFor(() => editor.editors.get(editor.getDocument(sample.fsPath))?.ready, 'Webview not ready');
+        await vscode.commands.executeCommand('matrixspy.showVariable', 'demo', sample.fsPath,
+            host.getDocumentContext(sample.fsPath).revision);
         await waitFor(
             () => host.getDocumentContext(sample.fsPath)?.view?.variableName === 'demo',
             'Webview not ready'

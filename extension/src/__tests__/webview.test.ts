@@ -46,7 +46,7 @@ function page(restored?: unknown, width = 1040) {
         doc = w.document;
     const byId = (id: string) => doc.getElementById(id)!;
     const send = (data: object) => w.dispatchEvent(new w.MessageEvent('message', { data }));
-    const load = (data: object, revision = 1) =>
+    const open = (data: object, revision = 1) =>
         send({
             command: 'fileLoaded',
             revision,
@@ -54,6 +54,12 @@ function page(restored?: unknown, width = 1040) {
             customColormaps: {}
         });
     const select = (variableName: string) => send({ command: 'showVariable', variableName });
+    const load = (data: object, revision = 1) => {
+        open(data, revision);
+        if (!byId('welcome').hidden) {
+            select(Object.keys(data)[0]);
+        }
+    };
     const change = (id: string, value: string) => {
         (byId(id) as HTMLInputElement).value = value;
         byId(id).dispatchEvent(new w.Event('change'));
@@ -72,7 +78,7 @@ function page(restored?: unknown, width = 1040) {
             }
         });
     expect(output).toEqual([{ command: 'ready' }]);
-    return { send, load, select, byId, change, requests, reply, doc, output, errors, w, state: () => state };
+    return { send, open, load, select, byId, change, requests, reply, doc, output, errors, w, state: () => state };
 }
 afterEach(() => {
     for (const { window } of active.splice(0)) {
@@ -90,6 +96,61 @@ const array = (shape: number[], data: unknown = null, dtype = 'float64') => ({
 const lazy = array([2, 2, 3]);
 
 describe('Actual Webview script and DOM', () => {
+    test('classic landing waits for selection, keeps the icons and settings, and scopes the cards to the plane', () => {
+        const p = page();
+        p.open({ A: array([2, 2], [[1, 2], [3, 4]]), D: { _type: 'struct', x: 5 } });
+        expect(p.byId('welcome').hidden).toBe(false);
+        expect(p.byId('preview').hidden).toBe(true);
+        expect(p.requests()).toHaveLength(0);
+        expect(p.byId('count').textContent).toBe('2');
+        expect(p.doc.querySelector('.sidebar-tree-icon')?.textContent).toBe('📊');
+        p.doc.querySelector<HTMLButtonElement>('[data-path="A"] .leaf')!.click();
+        expect(p.byId('welcome').hidden).toBe(true);
+        expect(p.doc.querySelector('.preview-title')?.textContent).toBe('A');
+        expect(Array.from(p.doc.querySelectorAll('.stat-value'), x => x.textContent)).toEqual([
+            '1.0000', '4.0000', '2.5000', '1.1180', '1.1500', '1.7500', '2.5000', '3.2500', '3.8500'
+        ]);
+        expect(p.byId('advanced').hidden).toBe(true);
+        p.byId('more').click();
+        p.byId('axesBtn').click();
+        expect(p.byId('dimensions').hidden).toBe(false);
+        p.byId('themeLight').click();
+        expect(p.doc.body.classList.contains('theme-light')).toBe(true);
+        const reopened = page(p.state());
+        reopened.open({ A: array([2, 2], [[1, 2], [3, 4]]) });
+        expect(reopened.byId('themeLight').getAttribute('aria-pressed')).toBe('true');
+        expect(reopened.byId('name').textContent).toBe('A');
+        expect(p.errors).toEqual([]);
+    });
+    test('nonfinite plane values do not pollute classic percentiles or survive a failed request', () => {
+        const p = page();
+        p.load({ A: lazy });
+        p.reply(p.requests()[0], [1, Infinity, NaN, 9]);
+        expect(p.byId('counts').textContent).toContain('NaN: 1');
+        expect(p.byId('counts').textContent).toContain('Inf: 1');
+        expect(p.byId('percentiles').textContent).toContain('P505.0000');
+        p.change('sliceValue2', '3');
+        expect(p.byId('summary').getAttribute('aria-busy')).toBe('true');
+        p.send({ ...p.requests().at(-1), command: 'sliceLoaded', success: false, error: 'No data' });
+        expect(p.byId('summary').hidden).toBe(true);
+        expect(p.errors).toEqual([]);
+    });
+    test('classic vector grid pages without rounding the data or changing MATLAB orientation', () => {
+        const p = page();
+        const series = Array.from({ length: 51 }, (_, i) => i + 1 / 3);
+        p.load({ series: { ...array([51], series), original_shape: [51, 1] } });
+        expect(p.doc.querySelectorAll('.vector-item')).toHaveLength(50);
+        expect(p.doc.querySelector('.vector-item')?.getAttribute('title')).toContain('series(1, 1) = 0.3333333333333333');
+        p.doc.querySelector<HTMLButtonElement>('#vector .load-more-btn')!.click();
+        expect(p.doc.querySelectorAll('.vector-item')).toHaveLength(51);
+        p.byId('imageTab').click();
+        expect(p.byId('chart').hidden).toBe(false);
+        p.byId('gridTab').click();
+        expect(p.byId('vector').hidden).toBe(false);
+        p.byId('tableTab').click();
+        expect(p.doc.querySelector('tbody td')?.textContent).toBe('0.3333333333333333');
+        expect(p.errors).toEqual([]);
+    });
     test('retry after a file load failure restarts the ready handshake', () => {
         const p = page();
         p.send({ command: 'error', retryable: true, error: 'Python unavailable' });
@@ -178,7 +239,7 @@ describe('Actual Webview script and DOM', () => {
                 encoded_data: Buffer.from(new Float32Array(30).fill(1).buffer).toString('base64')
             }
         });
-        p.change('mode', 'imag');
+        p.doc.querySelector<HTMLButtonElement>('#mode button[value=imag]')!.click();
         p.byId('log').click();
         p.byId('exportBtn').click();
         expect(p.output.at(-1)).toMatchObject({
