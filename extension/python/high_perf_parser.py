@@ -1,4 +1,7 @@
 import sys
+import re
+import threading
+from collections import OrderedDict
 import scipy.io
 import numpy as np
 import warnings
@@ -51,9 +54,30 @@ class LoadSliceRequest:
 class HighPerfMatParser:
 
     MAX_ARRAY_ELEMENTS = 100_000_000
+    # Upper bound on cached raw variables for load_slice. Bounded memory:
+    # at most 4 variables and 512 MB of ndarray payload across all files.
+    SLICE_CACHE_MAX_ENTRIES = 4
+    SLICE_CACHE_MAX_BYTES = 512 * 1024 * 1024
+    # Cache fully-built slice responses (slice + stats + base64 payload) so
+    # revisiting a slice is a dict lookup instead of slice + percentile
+    # statistics + base64 encoding again.
+    SLICE_RESPONSE_CACHE_MAX_ENTRIES = 48
+    SLICE_RESPONSE_CACHE_MAX_BYTES = 256 * 1024 * 1024
 
     def __init__(self, max_preview_size: int = 50000) -> None:
         self.max_preview_size = max_preview_size
+        # All cache state is guarded by one lock: the daemon dispatches
+        # requests to a 4-worker ThreadPoolExecutor, and unsynchronized
+        # OrderedDict move_to_end/popitem across threads races (a key can be
+        # evicted between an `in` check and its move_to_end -> KeyError).
+        self._cache_lock = threading.Lock()
+        # (path, variable, mtime_ns, size) -> ndarray. Makes slice navigation
+        # O(slice) instead of re-parsing the file / HDF5 tree per click.
+        self._slice_cache: 'OrderedDict[tuple, np.ndarray]' = OrderedDict()
+        self._slice_cache_bytes = 0
+        # (path, variable, mtime_ns, size, axis, index) -> response dict.
+        self._slice_resp_cache: 'OrderedDict[tuple, Dict[str, Any]]' = OrderedDict()
+        self._slice_resp_bytes = 0
 
     def parse_file(self, file_path: str, progress_callback=None) -> Dict[str, Any]:
         try:
@@ -148,23 +172,17 @@ class HighPerfMatParser:
     def load_slice(self, file_path: str, variable_name: str,
                    axis: int, index: int) -> Dict[str, Any]:
         try:
-            version = self._detect_version(file_path)
-            value = None
+            # Response-level cache: revisiting a slice must not redo the
+            # slice + statistics + base64 encode. Hit = dict lookup.
+            stat = self._stat_key(file_path)
+            resp_key = (stat + (variable_name, axis, index)) if stat else None
+            if resp_key is not None:
+                with self._cache_lock:
+                    if resp_key in self._slice_resp_cache:
+                        self._slice_resp_cache.move_to_end(resp_key)
+                        return self._slice_resp_cache[resp_key]
 
-            if version == 'v7.3':
-                # For v7.3 files, variables can be nested inside HDF5 groups
-                # (e.g. scalar_K1/lrImages). The webview sends the leaf
-                # variable name only (e.g. 'lrImages'), so we need to find
-                # the full HDF5 path by searching recursively.
-                value = self._load_v73_variable(file_path, variable_name)
-            else:
-                # For v5 files, loadmat with variable_names loads top-level
-                # vars only. Nested struct fields aren't directly loadable;
-                # fall through to the full-load path.
-                data = scipy.io.loadmat(file_path, variable_names=[variable_name],
-                                       simplify_cells=True, struct_as_record=False,
-                                       squeeze_me=True)
-                value = data.get(variable_name)
+            value = self._load_variable_for_slice(file_path, variable_name)
 
             if value is None:
                 raise ValueError(f"Variable '{variable_name}' not found")
@@ -183,41 +201,73 @@ class HighPerfMatParser:
             slice_data = value[tuple(slices)]
 
             if slice_data.ndim > 2:
-                new_shape = [s for i, s in enumerate(slice_data.shape) if i != axis]
-                slice_data = slice_data.reshape(new_shape) if new_shape else slice_data.flatten()
+                # Flatten all leading axes into rows (row-major) and keep the
+                # last axis as columns. The old code dropped a second axis by
+                # index, which both discarded data and raised a reshape error
+                # for most 4D+ inputs (any axis except the last one).
+                rows = int(np.prod(slice_data.shape[:-1]))
+                slice_data = slice_data.reshape(rows, slice_data.shape[-1])
 
             if slice_data.ndim < 2:
                 slice_data = slice_data.reshape(slice_data.shape[0], -1)
 
-            # For complex slices, send the magnitude for visualization
-            # and include the raw complex data statistics.
             is_complex_slice = np.iscomplexobj(slice_data)
             if is_complex_slice:
-                vis_data = np.abs(slice_data)
+                # Transfer interleaved [re, im] float32 pairs so the webview
+                # can derive magnitude / phase / real / imag views locally.
+                # Sending only np.abs() made the phase/real/imag view modes
+                # show wrong (magnitude) data.
+                inter = np.empty(slice_data.size * 2, dtype=np.float32)
+                inter[0::2] = slice_data.real.ravel()
+                inter[1::2] = slice_data.imag.ravel()
+                raw_bytes = inter.tobytes()
+                stats_source = np.abs(slice_data)
             else:
-                vis_data = slice_data
+                raw_bytes = np.ascontiguousarray(slice_data, dtype=np.float32).tobytes()
+                stats_source = slice_data
 
-            raw_bytes = np.ascontiguousarray(vis_data, dtype=np.float32).tobytes()
             encoded = base64.b64encode(raw_bytes).decode('ascii')
 
             result_data: Dict[str, Any] = {
                 '_type': 'slice',
                 'shape': list(slice_data.shape),
-                'dtype': 'complex128' if is_complex_slice else str(vis_data.dtype),
+                'dtype': str(slice_data.dtype),
                 'axis': axis,
                 'index': index,
                 'encoded_data': encoded,
-                'statistics': self._get_stats(slice_data)
+                'statistics': self._get_stats(stats_source)
             }
             if is_complex_slice:
                 result_data['complex'] = True
-                result_data['note'] = 'Magnitude displayed; imaginary part preserved in statistics'
+                result_data['note'] = ('Interleaved real/imag float32 pairs; '
+                                       'webview derives magnitude/phase/real/imag views')
 
-            return {
+            response = {
                 'success': True,
                 'variable_name': variable_name,
                 'data': result_data
             }
+
+            if resp_key is not None:
+                with self._cache_lock:
+                    # A concurrent worker may have inserted the same key
+                    # while we were building our response — reuse theirs.
+                    existing = self._slice_resp_cache.get(resp_key)
+                    if existing is not None:
+                        self._slice_resp_cache.move_to_end(resp_key)
+                        return existing
+                    self._slice_resp_cache[resp_key] = response
+                    self._slice_resp_bytes += len(encoded)
+                    while (len(self._slice_resp_cache) > self.SLICE_RESPONSE_CACHE_MAX_ENTRIES
+                            or self._slice_resp_bytes > self.SLICE_RESPONSE_CACHE_MAX_BYTES) \
+                            and len(self._slice_resp_cache) > 1:
+                        _, evicted = self._slice_resp_cache.popitem(last=False)
+                        ev = evicted.get('data') or {}
+                        enc = ev.get('encoded_data')
+                        if enc:
+                            self._slice_resp_bytes -= len(enc)
+
+            return response
         except MatParseError as e:
             return {
                 'success': False,
@@ -323,24 +373,56 @@ class HighPerfMatParser:
             if not isinstance(value, np.ndarray):
                 value = np.array(value)
 
-            wb = openpyxl.Workbook()
-            ws = wb.active
-            ws.title = variable_name[:31]
+            # Excel sheet limits. Check up front: openpyxl in-memory cells
+            # cost ~1KB each, so a 100M-element array would OOM the daemon
+            # before the limit error ever surfaced.
+            MAX_ROWS = 1_048_576
+            MAX_COLS = 16_384
+
+            def _cell_value(v):
+                # openpyxl cannot serialize complex values or write NaN/Inf
+                # as valid XML — map them to strings.
+                if isinstance(v, complex) or np.iscomplexobj(v):
+                    return str(v)
+                if isinstance(v, (bool, np.bool_)):
+                    return bool(v)
+                if isinstance(v, (float, np.floating)):
+                    f = float(v)
+                    if f != f:
+                        return 'NaN'
+                    if f == float('inf'):
+                        return 'Inf'
+                    if f == float('-inf'):
+                        return '-Inf'
+                    return f
+                if isinstance(v, (int, np.integer)):
+                    return int(v)
+                return str(v)
+
+            # write_only mode streams rows to disk instead of holding every
+            # cell object in memory — essential for large exports.
+            wb = openpyxl.Workbook(write_only=True)
+            ws = wb.create_sheet(variable_name[:31])
 
             if value.ndim == 1:
-                for i, v in enumerate(value):
-                    ws.cell(row=i + 1, column=1, value=float(v) if np.issubdtype(type(v), np.floating) else int(v) if np.issubdtype(type(v), np.integer) else str(v))
+                if value.size > MAX_ROWS:
+                    raise ValueError(
+                        f"Array too large for xlsx: {value.size} values (max {MAX_ROWS} rows)")
+                for v in value:
+                    ws.append([_cell_value(v)])
             elif value.ndim == 2:
-                for i, row in enumerate(value):
-                    for j, v in enumerate(row):
-                        cell_val = float(v) if np.issubdtype(type(v), np.floating) else int(v) if np.issubdtype(type(v), np.integer) else str(v)
-                        ws.cell(row=i + 1, column=j + 1, value=cell_val)
+                rows, cols = value.shape
+                if rows > MAX_ROWS or cols > MAX_COLS:
+                    raise ValueError(
+                        f"Array too large for xlsx: {rows}x{cols} (max {MAX_ROWS}x{MAX_COLS})")
+                for row in value:
+                    ws.append([_cell_value(v) for v in row])
             else:
                 flat = value.flatten()
-                ws.cell(row=1, column=1, value=f"Flattened {value.shape} array")
-                for i, v in enumerate(flat[:1048575]):
-                    cell_val = float(v) if np.issubdtype(type(v), np.floating) else int(v) if np.issubdtype(type(v), np.integer) else str(v)
-                    ws.cell(row=i + 2, column=1, value=cell_val)
+                n = min(flat.size, MAX_ROWS - 1)
+                ws.append([f"Flattened {value.shape} array (showing first {n})"])
+                for v in flat[:n]:
+                    ws.append([_cell_value(v)])
 
             wb.save(dest_path)
 
@@ -687,6 +769,11 @@ class HighPerfMatParser:
             return []
         if not np.issubdtype(arr.dtype, np.floating):
             return arr.tolist()
+        # Fast path: tolist() is a fast C-level conversion. The recursive
+        # NaN/Inf replacement below is pure Python and costs ~1µs/element,
+        # so only pay it when special values are actually present.
+        if not np.isnan(arr).any() and not np.isinf(arr).any():
+            return arr.tolist()
         data = arr.tolist()
         return self._replace_nan_inf(data)
 
@@ -768,6 +855,16 @@ class HighPerfMatParser:
             if arr.size > SAMPLE_THRESHOLD:
                 return self._estimate_stats_from_sample(arr)
 
+            # nanpercentile is by far the slowest stat (it sorts/partitions).
+            # For big slices use a deterministic strided subsample — the
+            # percentile estimates stay stable while cutting this pass ~25x.
+            PERCENTILE_SAMPLE_ELEMENTS = 500_000
+            p_arr = arr
+            if arr.size > PERCENTILE_SAMPLE_ELEMENTS:
+                flat = arr.ravel()
+                step = max(1, flat.size // PERCENTILE_SAMPLE_ELEMENTS)
+                p_arr = flat[::step]
+
             stats: Dict[str, Any] = {}
 
             if np.iscomplexobj(arr):
@@ -776,6 +873,19 @@ class HighPerfMatParser:
                 stats['max'] = self._safe_float(np.nanmax(abs_arr))
                 stats['mean'] = self._safe_float(np.nanmean(abs_arr))
                 stats['std'] = self._safe_float(np.nanstd(abs_arr))
+                try:
+                    percentiles = np.nanpercentile(np.abs(p_arr), [5, 25, 50, 75, 95])
+                    stats['percentiles'] = {
+                        'p5': self._safe_float(percentiles[0]),
+                        'p25': self._safe_float(percentiles[1]),
+                        'p50': self._safe_float(percentiles[2]),
+                        'p75': self._safe_float(percentiles[3]),
+                        'p95': self._safe_float(percentiles[4])
+                    }
+                except Exception:
+                    stats['percentiles'] = None
+                stats['nan_count'] = int(np.isnan(arr).sum())
+                stats['inf_count'] = int(np.isinf(arr).sum())
             else:
                 stats['min'] = self._safe_float(np.nanmin(arr))
                 stats['max'] = self._safe_float(np.nanmax(arr))
@@ -784,7 +894,7 @@ class HighPerfMatParser:
 
             if np.issubdtype(arr.dtype, np.floating):
                 try:
-                    percentiles = np.nanpercentile(arr, [5, 25, 50, 75, 95])
+                    percentiles = np.nanpercentile(p_arr, [5, 25, 50, 75, 95])
                     stats['percentiles'] = {
                         'p5': self._safe_float(percentiles[0]),
                         'p25': self._safe_float(percentiles[1]),
@@ -798,7 +908,7 @@ class HighPerfMatParser:
                 stats['inf_count'] = int(np.isinf(arr).sum())
             else:
                 try:
-                    percentiles = np.percentile(arr, [5, 25, 50, 75, 95])
+                    percentiles = np.percentile(p_arr, [5, 25, 50, 75, 95])
                     stats['percentiles'] = {
                         'p5': self._safe_float(percentiles[0]),
                         'p25': self._safe_float(percentiles[1]),
@@ -1134,6 +1244,13 @@ class HighPerfMatParser:
                 mdict[name] = self._json_to_matlab(value)
 
             scipy.io.savemat(file_path, mdict, do_compression=True, format='5')
+            print(
+                'WARNING: MatrixSpy saved in v5 (Level-5) format. '
+                'If the original file was v7.3 (HDF5), some data types '
+                'may not be preserved. Use scipy.io.savemat with format="7.3" '
+                'for lossless round-tripping of v7.3 files.',
+                file=sys.stderr
+            )
             return {
                 'success': True,
                 'file_path': file_path,
@@ -1276,14 +1393,26 @@ class HighPerfMatParser:
             return self._json_to_complex_array(data)
 
         data = self._restore_nan_inf(data)
-        if dtype_str and dtype_str.startswith('float'):
-            arr = np.array(data, dtype=np.float64)
-        elif dtype_str and dtype_str.startswith('int'):
-            arr = np.array(data, dtype=np.int64)
-        elif dtype_str and dtype_str.startswith('uint'):
-            arr = np.array(data, dtype=np.uint64)
-        elif dtype_str == 'bool':
-            arr = np.array(data, dtype=np.bool_)
+        # Rebuild with the original dtype instead of defaulting everything to
+        # float64/int64/uint64: JSON numbers carry exact float32/int32/...-valued
+        # doubles (they came from arr.tolist()), so narrowing back is lossless
+        # and keeps saved files the same size and type as the original.
+        # uint64 values above 2^53 lose precision in JSON — unavoidable there.
+        dtype_map = {
+            'float16': np.float16, 'float32': np.float32, 'float64': np.float64,
+            'int8': np.int8, 'int16': np.int16, 'int32': np.int32, 'int64': np.int64,
+            'uint8': np.uint8, 'uint16': np.uint16, 'uint32': np.uint32, 'uint64': np.uint64,
+            'bool': np.bool_,
+        }
+        target = dtype_map.get(dtype_str)
+        if target is None and dtype_str.startswith('float'):
+            target = np.float64
+        elif target is None and dtype_str.startswith('int'):
+            target = np.int64
+        elif target is None and dtype_str.startswith('uint'):
+            target = np.uint64
+        if target is not None:
+            arr = np.array(data, dtype=target)
         else:
             arr = np.array(data)
         return arr
@@ -1318,6 +1447,104 @@ class HighPerfMatParser:
             return data
         return data
 
+    def _stat_key(self, file_path: str) -> Optional[tuple]:
+        """Identity key for cache entries: path + mtime_ns + size. Returns
+        None when the file cannot be stat'd (uncacheable)."""
+        import os
+        try:
+            st = os.stat(file_path)
+            return (file_path, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _load_variable_for_slice(self, file_path: str, variable_name: str) -> Optional[np.ndarray]:
+        """Load (and cache) the raw ndarray backing a slice request.
+
+        Slice navigation requests the same variable many times in a row (the
+        slider fires one request per index). Re-parsing the file / HDF5 tree
+        per click dominated latency for big variables, so loaded variables
+        are cached here keyed by (path, variable, mtime_ns, size). The cache
+        is bounded in count and bytes; files modified on disk miss naturally
+        via the mtime/size key parts.
+        """
+        stat = self._stat_key(file_path)
+        cache_key = (stat + (variable_name,)) if stat else None
+
+        if cache_key is not None:
+            with self._cache_lock:
+                if cache_key in self._slice_cache:
+                    self._slice_cache.move_to_end(cache_key)
+                    return self._slice_cache[cache_key]
+
+        if self._detect_version(file_path) == 'v7.3':
+            value = self._load_v73_variable(file_path, variable_name)
+        else:
+            value = self._load_v5_variable(file_path, variable_name)
+
+        if (cache_key is not None and isinstance(value, np.ndarray)
+                and value.dtype != object and value.size > 0):
+            with self._cache_lock:
+                existing = self._slice_cache.get(cache_key)
+                if existing is not None:
+                    return existing
+                self._slice_cache[cache_key] = value
+                self._slice_cache_bytes += int(value.nbytes)
+                while (len(self._slice_cache) > self.SLICE_CACHE_MAX_ENTRIES
+                        or self._slice_cache_bytes > self.SLICE_CACHE_MAX_BYTES) \
+                        and self._slice_cache:
+                    _, evicted = self._slice_cache.popitem(last=False)
+                    self._slice_cache_bytes -= int(evicted.nbytes)
+
+        return value
+
+    def _load_v5_variable(self, file_path: str, variable_name: str) -> Optional[np.ndarray]:
+        """Load a variable from a v5/v7 MAT file by dotted path or leaf name.
+
+        The webview sends dotted paths for arrays nested inside structs
+        (e.g. ``top.deep``). scipy.io.loadmat can only fetch top-level
+        variables by name, so we load the top-level root and navigate the
+        remaining parts through mat-struct objects and cell/object arrays.
+        ``{N}`` segments address 1-based cell elements.
+        """
+        parts = variable_name.split('.')
+        root_name = parts[0]
+        try:
+            data = scipy.io.loadmat(file_path, variable_names=[root_name],
+                                    simplify_cells=False, struct_as_record=False,
+                                    squeeze_me=True)
+        except Exception:
+            return None
+        current = data.get(root_name)
+        if current is None:
+            return None
+
+        for part in parts[1:]:
+            m = re.match(r'^\{(\d+)\}$', part)
+            if m:
+                idx = int(m.group(1)) - 1
+                if isinstance(current, np.ndarray) and current.dtype == object:
+                    flat = current.flatten()
+                    if 0 <= idx < flat.size:
+                        current = flat[idx]
+                        continue
+                return None
+            if isinstance(current, np.ndarray) and current.dtype == object:
+                # Cell array: find the first element exposing this field.
+                match = None
+                for el in current.flatten():
+                    if hasattr(el, '_fieldnames') and part in el._fieldnames:
+                        match = getattr(el, part)
+                        break
+                if match is None:
+                    return None
+                current = match
+            elif hasattr(current, '_fieldnames') and part in current._fieldnames:
+                current = getattr(current, part)
+            else:
+                return None
+
+        return current if isinstance(current, np.ndarray) else None
+
     def _load_v73_variable(self, file_path: str, variable_name: str) -> Optional[np.ndarray]:
         """Load a variable from a v7.3 (HDF5) MAT file by dot-path or leaf name.
 
@@ -1338,10 +1565,8 @@ class HighPerfMatParser:
         # Detect and strip trailing cell-index segment (e.g. "lrImages.{1}"
         # → "lrImages") so we look up the parent cell container.
         cell_index = None
-        cell_match = leaf_name.match(r'^{(\d+)}$') if hasattr(leaf_name, 'match') else None
-        # Use regex on string
         import re
-        m = re.match(r'^{(\d+)}$', leaf_name)
+        m = re.match(r'^\{(\d+)\}$', leaf_name)
         if m:
             cell_index = int(m.group(1))
             # Remove the .{N} suffix from both paths
@@ -1360,35 +1585,50 @@ class HighPerfMatParser:
                 # Object dtype means this is an HDF5 reference wrapping
                 # a cell array. Fall through to mat73 which can resolve it.
 
-        # Step 2: Try mat73 with the leaf name (handles simple top-level vars).
+        # Step 2: Try mat73, first with the full nested path so nested
+        # variables (e.g. 'D/fa') load only their own subtree instead of
+        # falling through to a whole-tree leaf search.
         try:
             import mat73
-            data = mat73.loadmat(file_path, only_include=leaf_name, use_attrdict=True)
-            value = data.get(leaf_name)
-            if value is not None:
-                return self._hdf5_to_ndarray(value)
-        except Exception:
+            for include in (hdf5_path, leaf_name):
+                try:
+                    data = mat73.loadmat(file_path, only_include=[include],
+                                         use_attrdict=True)
+                except Exception:
+                    continue
+                value = data.get(include) if include == leaf_name else None
+                if value is None:
+                    value = self._find_nested(data, leaf_name)
+                if value is not None:
+                    arr = self._hdf5_to_ndarray(value)
+                    if arr is not None:
+                        return arr
+        except ImportError:
             pass
 
         # Step 3: Search h5py tree for matching leaf name.
         with h5py.File(file_path, 'r') as f:
             matches: list = []
+            exact: list = []
             def _visitor(name, obj):
                 if name.split('/')[-1] == leaf_name and isinstance(obj, h5py.Dataset):
-                    # Prefer non-object datasets (actual data) over object
-                    # references (cell-array wrappers). Also prefer the
-                    # dataset whose full path matches the requested dot-path.
-                    if obj.dtype != object:
-                        matches.insert(0, obj)  # prioritize non-object
+                    # Rank matches: 1) full HDF5 path equals the requested
+                    # dot-path (the unambiguous one), 2) non-object dataset
+                    # (actual data), 3) object references (cell wrappers).
+                    if name.replace('/', '.') == variable_name:
+                        exact.append(obj)
+                    elif obj.dtype != object:
+                        matches.insert(0, obj)
                     else:
                         matches.append(obj)
             f.visititems(_visitor)
 
-            if not matches:
+            ordered = exact + matches
+            if not ordered:
                 return None
 
-            ds = matches[0]
-            # If the first match is an object-dtype dataset (an HDF5
+            ds = ordered[0]
+            # If the best match is an object-dtype dataset (an HDF5
             # reference wrapping a cell array), fall back to mat73 which
             # can resolve references.
             if ds.dtype == object:
@@ -1534,14 +1774,21 @@ def daemon_main() -> None:
         try:
             if request_id is not None:
                 obj['_request_id'] = request_id
-            line = json.dumps(obj) + '\n'
+            # Compact separators: the response lines are megabytes for large
+            # previews; dropping whitespace cuts payload ~10% and speeds up
+            # both the dump and the webview's JSON.parse.
+            line = json.dumps(obj, separators=(',', ':'), allow_nan=False) + '\n'
             with stdout_lock:
                 stdout.write(line)
                 stdout.flush()
         except Exception as exc:
             try:
                 with stdout_lock:
+                    # Keep _request_id on the fallback too: without it the
+                    # host drops the line and the request hangs until its
+                    # timeout instead of failing fast.
                     stdout.write(json.dumps({
+                        '_request_id': request_id,
                         'success': False,
                         'error': f'Daemon response serialization failed: {exc}',
                         'code': 'SERIALIZE_ERROR'

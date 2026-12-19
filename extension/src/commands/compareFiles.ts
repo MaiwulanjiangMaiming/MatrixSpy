@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import * as nls from 'vscode-nls';
 import { getPythonBridge } from '../extension';
+import { getActiveMatFilePath } from '../utils/fileContext';
 
 const localize = nls.loadMessageBundle();
 
@@ -103,16 +104,6 @@ export async function compareFilesCommand(uri?: vscode.Uri) {
             vscode.window.showErrorMessage(localize('comparisonFailed', 'Comparison failed: {0}', error instanceof Error ? error.message : String(error)));
         }
     });
-}
-
-function getActiveMatFilePath(): string | null {
-    const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
-    if (tab?.input instanceof vscode.TabInputCustom) {
-        if (tab.input.viewType === 'matrixspy.matFile') {
-            return tab.input.uri.fsPath;
-        }
-    }
-    return null;
 }
 
 function showComparePanel(file1Path: string, file2Path: string, result: CompareResult) {

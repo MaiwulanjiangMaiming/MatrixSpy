@@ -5,18 +5,25 @@ export const CUSTOM_EDITOR_VIEW_TYPE = 'matrixspy.matFile';
 export const COMMANDS = {
     OPEN_FILE: 'matrixspy.openFile',
     EXPORT: 'matrixspy.export',
+    GENERATE_CODE: 'matrixspy.generateCode',
     REFRESH_VARIABLES: 'matrixspy.refreshVariables',
-    INSTALL_DEPS: 'matrixspy.installDeps',
     SHOW_VARIABLE: 'matrixspy.showVariable',
+    INSTALL_DEPS: 'matrixspy.installDeps',
     TEST_ENVIRONMENT: 'matrixspy.testEnvironment',
     SHOW_SETUP_WIZARD: 'matrixspy.showSetupWizard',
     SHOW_WELCOME: 'matrixspy.showWelcome',
-    RESET_WELCOME: 'matrixspy.resetWelcome'
+    RESET_WELCOME: 'matrixspy.resetWelcome',
+    COMPARE_FILES: 'matrixspy.compareFiles',
+    OPEN_RECENT: 'matrixspy.openRecent',
+    COPY_SUMMARY: 'matrixspy.copySummary',
+    RENAME_VARIABLE: 'matrixspy.renameVariable',
+    DELETE_VARIABLE: 'matrixspy.deleteVariable'
 } as const;
 
 export const CONFIG_KEYS = {
-    PYTHON_PATH: 'matrixspy.pythonPath',
-    MAX_DATA_SIZE: 'matrixspy.maxDataSize'
+    PYTHON_PATH: 'pythonPath',
+    ENABLE_TELEMETRY: 'enableTelemetry',
+    CUSTOM_COLORMAPS: 'customColormaps'
 } as const;
 
 export const PYTHON_SCRIPT = 'high_perf_parser.py';

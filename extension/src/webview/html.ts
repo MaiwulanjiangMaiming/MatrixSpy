@@ -9,7 +9,7 @@ export function getHtml(version: string): string {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; img-src data:;">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; img-src data:; worker-src blob:;">
     <title>MatrixSpy</title>
     <style nonce="${nonce}">${getCss()}</style>
 </head>
@@ -104,7 +104,7 @@ export function getHtml(version: string): string {
                 </a>
                 <a href="#" class="support-btn" id="contactLink" onclick="return false;">
                     <span class="support-icon">📧</span>
-                    <span>Contact Me</span>
+                    <span>Contact Me (中/EN)</span>
                 </a>
                 <div class="support-divider"></div>
                 <div class="support-note">

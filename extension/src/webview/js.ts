@@ -53,11 +53,11 @@ const state = {
     fullVariableData: null,
     currentDisplayMode: readState('displayMode', 'image'),
     currentViewMode: readState('viewMode', 'magnitude'),
-    currentAxis: parseInt(readState('axis', '2')),
-    currentSlice: parseInt(readState('slice', '0')),
-    currentShowCount1D: parseInt(readState('showCount1D', '50')),
-    currentShowRows2D: parseInt(readState('showRows2D', '50')),
-    currentShowCols2D: parseInt(readState('showCols2D', '20')),
+    currentAxis: parseInt(readState('axis', '2'), 10),
+    currentSlice: parseInt(readState('slice', '0'), 10),
+    currentShowCount1D: parseInt(readState('showCount1D', '50'), 10),
+    currentShowRows2D: parseInt(readState('showRows2D', '50'), 10),
+    currentShowCols2D: parseInt(readState('showCols2D', '20'), 10),
     currentFileData: null,
     currentActiveVariable: null,
     sidebarCollapsed: readState('sidebarCollapsed', false),
@@ -136,22 +136,33 @@ MatViewerStore.prototype.redo = function() {
 MatViewerStore.prototype.persist = function() {
     try {
         var persistKeys = ['currentDisplayMode','currentViewMode','currentAxis','currentSlice','currentColormap','current1DViewMode','sidebarCollapsed'];
-        var obj = {};
+        var s = vscode.getState() || {};
+        if (typeof s === 'string') { try { s = JSON.parse(s); } catch(e2) { s = {}; } }
         for (var i = 0; i < persistKeys.length; i++) {
             if (this._state[persistKeys[i]] !== undefined) {
-                obj[persistKeys[i]] = this._state[persistKeys[i]];
+                s[persistKeys[i]] = this._state[persistKeys[i]];
             }
         }
-        vscode.setState(JSON.stringify(obj));
+        vscode.setState(s);
     } catch(e) {}
 };
 MatViewerStore.prototype.restore = function() {
     try {
         var saved = vscode.getState();
-        if (saved) {
-            var obj = JSON.parse(saved);
-            this.setMany(obj);
+        if (!saved) return;
+        var obj = saved;
+        if (typeof saved === 'string') {
+            try { obj = JSON.parse(saved); } catch(e2) { return; }
         }
+        var persistKeys = ['currentDisplayMode','currentViewMode','currentAxis','currentSlice','currentColormap','current1DViewMode','sidebarCollapsed'];
+        var restored = {};
+        for (var i = 0; i < persistKeys.length; i++) {
+            var k = persistKeys[i];
+            if (obj[k] !== undefined) {
+                restored[k] = obj[k];
+            }
+        }
+        this.setMany(restored);
     } catch(e) {}
 };
 
@@ -182,7 +193,22 @@ store.restore();
 store.snapshot();
 
 var sliceCache = new Map();
-var SLICE_CACHE_MAX = 10;
+var SLICE_CACHE_MAX = 60;
+// Byte-aware bound on top of the entry count (nested JS arrays are not
+// measurable, so entries carry a rough estimate).
+var SLICE_CACHE_MAX_BYTES = 320 * 1024 * 1024;
+var sliceCacheBytes = 0;
+
+function estimateSliceCacheBytes(data) {
+    if (!data || !data._rows || !data._cols) { return 0; }
+    // nested array (~8B/elem reference+number) + typed copy (4 or 8B/elem)
+    var perElem = 8 + (data._raw ? 8 : 4);
+    return data._rows * data._cols * perElem;
+}
+
+function currentSliceCacheKey() {
+    return state.currentActiveVariable + ':' + state.currentAxis + ':' + state.currentSlice;
+}
 var prefetchQueue = [];
 var isPrefetching = false;
 var lastSliceDirection = 1;
@@ -197,14 +223,33 @@ function sliceCachePut(axis, index, data) {
     // Map preserves insertion order; re-putting an existing key refreshes
     // its position so recently accessed entries survive eviction.
     if (sliceCache.has(key)) {
+        sliceCacheBytes -= sliceCache.get(key)._cacheBytes || 0;
         sliceCache.delete(key);
     }
+    data._cacheBytes = estimateSliceCacheBytes(data);
+    sliceCacheBytes += data._cacheBytes;
     sliceCache.set(key, data);
-    if (sliceCache.size > SLICE_CACHE_MAX) {
-        // Evict the oldest entry (first inserted key) — true LRU since
-        // sliceCacheGet also re-inserts on access.
+    // Evict oldest entries when over the count or byte budget. The slice
+    // currently on screen is pinned: if it surfaces as the oldest, refresh
+    // its position instead of evicting it (evicting it would force a
+    // refetch + visible reload of the frame the user is looking at).
+    var guard = 0;
+    while ((sliceCache.size > SLICE_CACHE_MAX || sliceCacheBytes > SLICE_CACHE_MAX_BYTES)
+        && sliceCache.size > 1 && guard < SLICE_CACHE_MAX * 2) {
         var oldestKey = sliceCache.keys().next().value;
+        if (oldestKey === currentSliceCacheKey()) {
+            var pinned = sliceCache.get(oldestKey);
+            sliceCache.delete(oldestKey);
+            sliceCache.set(oldestKey, pinned);
+            oldestKey = sliceCache.keys().next().value;
+            if (oldestKey === currentSliceCacheKey()) {
+                break;
+            }
+        }
+        var oldest = sliceCache.get(oldestKey);
+        sliceCacheBytes -= oldest._cacheBytes || 0;
         sliceCache.delete(oldestKey);
+        guard++;
     }
 }
 
@@ -220,12 +265,26 @@ function sliceCacheGet(axis, index) {
 
 function sliceCacheClear() {
     sliceCache.clear();
+    sliceCacheBytes = 0;
     prefetchQueue = [];
     lastSliceIndex = -1;
     lastSliceDirection = 1;
+    // Drop any pending coalesced request and in-flight marker so a fresh
+    // variable/axis starts with clean request state.
+    if (sliceRequestTimer) {
+        clearTimeout(sliceRequestTimer);
+        sliceRequestTimer = null;
+    }
+    sliceInFlightKey = null;
 }
 
 function prefetchSlices(axis, currentIndex, maxSlice) {
+    // Never race ahead of the slice the user is waiting for: while the
+    // currently wanted slice is still loading, prefetching would interleave
+    // its responses with the wanted one and delay the frame that matters.
+    if (!sliceCacheGet(axis, currentIndex)) {
+        return;
+    }
     if (lastSliceIndex >= 0 && currentIndex !== lastSliceIndex) {
         lastSliceDirection = currentIndex > lastSliceIndex ? 1 : -1;
     }
@@ -598,7 +657,15 @@ function selectTreeItem(path) {
     state.currentVariableData = { name: parts[parts.length - 1] };
     state.currentDisplayMode = readState('displayMode', 'image');
     state.currentViewMode = readState('viewMode', 'magnitude');
-    state.currentAxis = parseInt(readState('axis', '2'));
+    state.currentAxis = parseInt(readState('axis', '2'), 10);
+    // Clamp restored UI state to the new variable's dimensions — the
+    // persisted axis came from whichever variable was open last and may not
+    // exist on this one (e.g. axis 3 restored onto a 2D array makes the
+    // slice slider max=-1 and getNDSlice return garbage).
+    var restoredNdim = (value && value.shape) ? value.shape.length : 0;
+    if (!(restoredNdim > 0 && state.currentAxis >= 0 && state.currentAxis < restoredNdim)) {
+        state.currentAxis = Math.max(0, Math.min(2, restoredNdim - 1));
+    }
     state.currentSlice = 0;
     state.currentLoadedSliceData = null;
     state.canvasScale = null;
@@ -1003,6 +1070,67 @@ function applyCanvasTransform() {
     canvas.style.transformOrigin = 'center center';
 }
 
+/**
+ * Map a client point to the canvas bitmap cell it visually covers,
+ * accounting for zoom and the CSS rotate/flip transform. The old code
+ * divided by the raw bounding rect scale, which ignores the transform:
+ * after rotate(90) or a flip, tooltips and ROI boxes read the wrong cells.
+ */
+function screenToDataCell(clientX, clientY) {
+    var canvas = document.getElementById('imageCanvas');
+    if (!canvas) return null;
+    var rect = canvas.getBoundingClientRect();
+    var nw = canvasZoomState.naturalWidth || canvas.width;
+    var nh = canvasZoomState.naturalHeight || canvas.height;
+    var scale = canvasZoomState.scale || (rect.width / nw);
+    if (!scale || !isFinite(scale) || scale <= 0) return null;
+    var localW = nw * scale;
+    var localH = nh * scale;
+    // Rotation around the center: the AABB center equals the element
+    // center, so offsets from the rect center are the rotated offsets.
+    var sx = clientX - (rect.left + rect.width / 2);
+    var sy = clientY - (rect.top + rect.height / 2);
+    var rot = ((canvasTransformState.rotation % 360) + 360) % 360;
+    var lx, ly;
+    if (rot === 90) { lx = sy; ly = -sx; }
+    else if (rot === 180) { lx = -sx; ly = -sy; }
+    else if (rot === 270) { lx = -sy; ly = sx; }
+    else { lx = sx; ly = sy; }
+    if (canvasTransformState.flipH) { lx = -lx; }
+    if (canvasTransformState.flipV) { ly = -ly; }
+    var col = Math.floor((lx + localW / 2) / scale);
+    var row = Math.floor((ly + localH / 2) / scale);
+    if (col < 0 || col >= nw || row < 0 || row >= nh) return null;
+    return { row: row, col: col };
+}
+
+/**
+ * Inverse of screenToDataCell: bitmap cell corner -> client coords.
+ * Used to draw the ROI overlay under rotation/flip (corner AABB).
+ */
+function dataCellToClient(col, row) {
+    var canvas = document.getElementById('imageCanvas');
+    if (!canvas) return null;
+    var rect = canvas.getBoundingClientRect();
+    var nw = canvasZoomState.naturalWidth || canvas.width;
+    var nh = canvasZoomState.naturalHeight || canvas.height;
+    var scale = canvasZoomState.scale || (rect.width / nw);
+    if (!scale || !isFinite(scale) || scale <= 0) return null;
+    var localW = nw * scale;
+    var localH = nh * scale;
+    var ux = col * scale - localW / 2;
+    var uy = row * scale - localH / 2;
+    if (canvasTransformState.flipH) { ux = -ux; }
+    if (canvasTransformState.flipV) { uy = -uy; }
+    var rot = ((canvasTransformState.rotation % 360) + 360) % 360;
+    var sx, sy;
+    if (rot === 90) { sx = -uy; sy = ux; }
+    else if (rot === 180) { sx = -ux; sy = -uy; }
+    else if (rot === 270) { sx = uy; sy = -ux; }
+    else { sx = ux; sy = uy; }
+    return { x: rect.left + rect.width / 2 + sx, y: rect.top + rect.height / 2 + sy };
+}
+
 function toggleROI() {
     state.roiState.active = !state.roiState.active;
     var roiBtn = document.getElementById('roiBtn');
@@ -1059,19 +1187,26 @@ function renderROIOverlay() {
     if (!viewer) return;
 
     var roi = state.roiState;
-    var canvasRect = canvas.getBoundingClientRect();
     var viewerRect = viewer.getBoundingClientRect();
 
-    var offsetX = canvasRect.left - viewerRect.left;
-    var offsetY = canvasRect.top - viewerRect.top;
-
-    var scaleX = canvasRect.width / (canvasZoomState.naturalWidth || canvasRect.width);
-    var scaleY = canvasRect.height / (canvasZoomState.naturalHeight || canvasRect.height);
-
-    var left = offsetX + Math.min(roi.startX, roi.endX) * scaleX;
-    var top = offsetY + Math.min(roi.startY, roi.endY) * scaleY;
-    var width = Math.abs(roi.endX - roi.startX) * scaleX;
-    var height = Math.abs(roi.endY - roi.startY) * scaleY;
+    // Map the four ROI corners from bitmap space to screen space
+    // (transform-aware) and take their AABB — under rotation the drawn
+    // rectangle stays axis-aligned but its width/height swap.
+    var cols = [Math.min(roi.startX, roi.endX), Math.max(roi.startX, roi.endX) + 1];
+    var rows = [Math.min(roi.startY, roi.endY), Math.max(roi.startY, roi.endY) + 1];
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (var ci = 0; ci < 2; ci++) {
+        for (var ri = 0; ri < 2; ri++) {
+            var pt = dataCellToClient(cols[ci], rows[ri]);
+            if (!pt) return;
+            minX = Math.min(minX, pt.x); minY = Math.min(minY, pt.y);
+            maxX = Math.max(maxX, pt.x); maxY = Math.max(maxY, pt.y);
+        }
+    }
+    var left = (minX - viewerRect.left);
+    var top = (minY - viewerRect.top);
+    var width = (maxX - minX);
+    var height = (maxY - minY);
 
     var overlay = document.getElementById('roiOverlay');
     if (!overlay) {
@@ -1089,14 +1224,24 @@ function showROIStats(stats) {
     if (!viewer) return;
 
     var roi = state.roiState;
-    var canvasRect = canvas.getBoundingClientRect();
     var viewerRect = viewer.getBoundingClientRect();
-    var scaleX = canvasRect.width / (canvasZoomState.naturalWidth || canvasRect.width);
-    var scaleY = canvasRect.height / (canvasZoomState.naturalHeight || canvasRect.height);
 
-    var left = (canvasRect.left - viewerRect.left) + Math.min(roi.startX, roi.endX) * scaleX;
-    var top = (canvasRect.top - viewerRect.top) + Math.min(roi.startY, roi.endY) * scaleY;
-    var width = Math.abs(roi.endX - roi.startX) * scaleX;
+    // Same transform-aware corner mapping as the overlay box, so the stats
+    // panel tracks the visual ROI instead of the pre-transform position.
+    var cols = [Math.min(roi.startX, roi.endX), Math.max(roi.startX, roi.endX) + 1];
+    var rows = [Math.min(roi.startY, roi.endY), Math.max(roi.startY, roi.endY) + 1];
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (var ci = 0; ci < 2; ci++) {
+        for (var ri = 0; ri < 2; ri++) {
+            var pt = dataCellToClient(cols[ci], rows[ri]);
+            if (!pt) return;
+            minX = Math.min(minX, pt.x); minY = Math.min(minY, pt.y);
+            maxX = Math.max(maxX, pt.x); maxY = Math.max(maxY, pt.y);
+        }
+    }
+    var left = minX - viewerRect.left;
+    var top = minY - viewerRect.top;
+    var width = maxX - minX;
 
     var panel = document.getElementById('roiStatsPanel');
     if (!panel) {
@@ -1138,24 +1283,24 @@ function initROIEvents() {
         if (!state.roiState.active) return;
         if (e.button !== 0) return;
         e.preventDefault();
-        var rect = canvas.getBoundingClientRect();
-        var scaleX = (canvasZoomState.naturalWidth || canvas.width) / rect.width;
-        var scaleY = (canvasZoomState.naturalHeight || canvas.height) / rect.height;
-        state.roiState.startX = Math.round((e.clientX - rect.left) * scaleX);
-        state.roiState.startY = Math.round((e.clientY - rect.top) * scaleY);
-        state.roiState.endX = state.roiState.startX;
-        state.roiState.endY = state.roiState.startY;
+        // Capture the bitmap cell under the cursor (transform-aware), not a
+        // raw rect-scaled coordinate that breaks under rotate/flip.
+        var cell = screenToDataCell(e.clientX, e.clientY);
+        if (!cell) return;
+        state.roiState.startX = cell.col;
+        state.roiState.startY = cell.row;
+        state.roiState.endX = cell.col;
+        state.roiState.endY = cell.row;
         state.roiState.dragging = true;
         removeROIOverlay();
     });
 
     canvas.addEventListener('mousemove', function(e) {
         if (!state.roiState.dragging) return;
-        var rect = canvas.getBoundingClientRect();
-        var scaleX = (canvasZoomState.naturalWidth || canvas.width) / rect.width;
-        var scaleY = (canvasZoomState.naturalHeight || canvas.height) / rect.height;
-        state.roiState.endX = Math.max(0, Math.min(Math.round((e.clientX - rect.left) * scaleX), canvasZoomState.naturalWidth - 1));
-        state.roiState.endY = Math.max(0, Math.min(Math.round((e.clientY - rect.top) * scaleY), canvasZoomState.naturalHeight - 1));
+        var cell = screenToDataCell(e.clientX, e.clientY);
+        if (!cell) return;
+        state.roiState.endX = cell.col;
+        state.roiState.endY = cell.row;
         renderROIOverlay();
     });
 
@@ -1208,17 +1353,13 @@ function initHeatmapTooltip() {
                 heatmapTooltip.style.display = 'none';
                 return;
             }
-            var rect = canvas.getBoundingClientRect();
-            var nw = canvasZoomState.naturalWidth || canvas.width;
-            var nh = canvasZoomState.naturalHeight || canvas.height;
-            var scaleX = nw / rect.width;
-            var scaleY = nh / rect.height;
-            var col = Math.floor((e.clientX - rect.left) * scaleX);
-            var row = Math.floor((e.clientY - rect.top) * scaleY);
-            if (col < 0 || col >= nw || row < 0 || row >= nh) {
+            var cell = screenToDataCell(e.clientX, e.clientY);
+            if (!cell) {
                 heatmapTooltip.style.display = 'none';
                 return;
             }
+            var col = cell.col;
+            var row = cell.row;
             var currentData = pendingCanvasData;
             if (!currentData || !currentData[row]) {
                 heatmapTooltip.style.display = 'none';
@@ -1378,14 +1519,10 @@ function initHeatmapContextMenu() {
 
     canvas.addEventListener('contextmenu', function(e) {
         e.preventDefault();
-        var rect = canvas.getBoundingClientRect();
-        var nw = canvasZoomState.naturalWidth || canvas.width;
-        var nh = canvasZoomState.naturalHeight || canvas.height;
-        var scaleX = nw / rect.width;
-        var scaleY = nh / rect.height;
-        var col = Math.floor((e.clientX - rect.left) * scaleX);
-        var row = Math.floor((e.clientY - rect.top) * scaleY);
-        if (col < 0 || col >= nw || row < 0 || row >= nh) return;
+        var cell = screenToDataCell(e.clientX, e.clientY);
+        if (!cell) return;
+        var col = cell.col;
+        var row = cell.row;
         var currentData = pendingCanvasData;
         var val = (currentData && currentData[row]) ? currentData[row][col] : undefined;
         var valStr;
@@ -1632,10 +1769,10 @@ function showFullHistogram() {
     });
     document.getElementById('fhBinSlider').addEventListener('input', function() {
         document.getElementById('fhBinCount').textContent = this.value;
-        drawFullHistogramSVG(currentData, stats, parseInt(this.value), document.getElementById('fhLogY').checked);
+        drawFullHistogramSVG(currentData, stats, parseInt(this.value, 10), document.getElementById('fhLogY').checked);
     });
     document.getElementById('fhLogY').addEventListener('change', function() {
-        drawFullHistogramSVG(currentData, stats, parseInt(document.getElementById('fhBinSlider').value), this.checked);
+        drawFullHistogramSVG(currentData, stats, parseInt(document.getElementById('fhBinSlider').value, 10), this.checked);
     });
 
     drawFullHistogramSVG(currentData, stats, 30, false);
@@ -1806,6 +1943,31 @@ var RENDER_WORKER_CODE = [
     '    var windowMin = windowCenter - windowHalf;',
     '    var windowMax = windowCenter + windowHalf;',
     '    var windowRange = windowMax - windowMin || 1;',
+    '    if (d.typed) {',
+    // Fast path: contiguous Float32Array — no per-element [y][x] lookups
+    // and no structured clone of a nested array tree.
+    '        var n = width * height;',
+    '        var buf = new ArrayBuffer(n * 4);',
+    '        var px = new Uint8ClampedArray(buf);',
+    '        var arr = d.arr;',
+    '        for (var i = 0; i < n; i++) {',
+    '            var v = arr[i];',
+    '            var pi = i * 4;',
+    '            if (isNaN(v)) {',
+    '                px[pi] = 180; px[pi+1] = 60; px[pi+2] = 60; px[pi+3] = 200;',
+    '            } else if (!isFinite(v)) {',
+    '                px[pi] = 60; px[pi+1] = 60; px[pi+2] = 180; px[pi+3] = 200;',
+    '            } else {',
+    '                var norm = (v - windowMin) / windowRange;',
+    '                norm = Math.max(0, Math.min(1, norm));',
+    '                var li = Math.min(255, Math.max(0, Math.round(norm * 255)));',
+    '                var rgb = lut[li];',
+    '                px[pi] = rgb[0]; px[pi+1] = rgb[1]; px[pi+2] = rgb[2]; px[pi+3] = 255;',
+    '            }',
+    '        }',
+    '        self.postMessage({pixels: px, width: width, height: height, min: min, max: max}, [buf]);',
+    '        return;',
+    '    }',
     '    var buf = new ArrayBuffer(width * height * 4);',
     '    var pixels = new Uint8ClampedArray(buf);',
     '    for (var y = 0; y < height; y++) {',
@@ -1828,7 +1990,8 @@ var RENDER_WORKER_CODE = [
     '            }',
     '        }',
     '    }',
-    '    self.postMessage({pixels: pixels, width: width, height: height}, [buf]);',
+    // Echo min/max back so the colorbar path does not need another O(N) scan.
+    '    self.postMessage({pixels: pixels, width: width, height: height, min: min, max: max}, [buf]);',
     '};'
 ].join('\\n');
 
@@ -1848,15 +2011,24 @@ function createRenderWorker() {
             var imageData = new ImageData(new Uint8ClampedArray(result.pixels), result.width, result.height);
             ctx.putImageData(imageData, 0, 0);
             var colormap = COLORMAPS[state.currentColormap] || COLORMAPS.grayscale;
-            var min = Infinity, max = -Infinity;
-            var currentData = pendingCanvasData;
-            if (currentData) {
-                for (var y = 0; y < currentData.length; y++) {
-                    for (var x = 0; x < currentData[y].length; x++) {
-                        var v = currentData[y][x];
-                        if (typeof v === 'number' && isFinite(v)) {
-                            if (v < min) min = v;
-                            if (v > max) max = v;
+            var min, max;
+            // The worker echoes the windowing range it used — reuse it
+            // instead of rescanning every pixel for min/max.
+            if (typeof result.min === 'number' && isFinite(result.min)
+                && typeof result.max === 'number' && isFinite(result.max)) {
+                min = result.min;
+                max = result.max;
+            } else {
+                min = Infinity; max = -Infinity;
+                var currentData = pendingCanvasData;
+                if (currentData) {
+                    for (var y = 0; y < currentData.length; y++) {
+                        for (var x = 0; x < currentData[y].length; x++) {
+                            var v = currentData[y][x];
+                            if (typeof v === 'number' && isFinite(v)) {
+                                if (v < min) min = v;
+                                if (v > max) max = v;
+                            }
                         }
                     }
                 }
@@ -1888,8 +2060,10 @@ function renderImageToCanvasFallback(data) {
 
     var totalElements = height * width;
 
-    canvas.width = width;
-    canvas.height = height;
+    // Same no-flicker rule as renderImageToCanvas: keep previous pixels
+    // when the dimensions are unchanged.
+    if (canvas.width !== width) { canvas.width = width; }
+    if (canvas.height !== height) { canvas.height = height; }
 
     canvasZoomState.naturalWidth = width;
     canvasZoomState.naturalHeight = height;
@@ -2033,8 +2207,14 @@ function renderImageToCanvas(data) {
 
     var totalElements = height * width;
 
-    canvas.width = width;
-    canvas.height = height;
+    // Only resize when dimensions actually changed. Assigning canvas.width
+    // (even with the same value) resets the canvas to transparent, which
+    // blanks the previous frame until the worker's async putImageData lands
+    // — that gap is exactly the flicker seen while dragging the slice
+    // slider. Keeping the old pixels means the previous slice stays visible
+    // until the new one is ready to overwrite it in a single paint.
+    if (canvas.width !== width) { canvas.width = width; }
+    if (canvas.height !== height) { canvas.height = height; }
 
     canvasZoomState.naturalWidth = width;
     canvasZoomState.naturalHeight = height;
@@ -2059,20 +2239,27 @@ function renderImageToCanvas(data) {
     updateCanvasZoomDisplay();
 
     if (totalElements > 500000) {
-        var min = Infinity, max = -Infinity;
-        for (var y = 0; y < height; y++) {
-            for (var x = 0; x < width; x++) {
-                var val = data[y][x];
-                if (typeof val === 'number' && isFinite(val)) {
-                    if (val < min) min = val;
-                    if (val > max) max = val;
+        // Prefer precomputed statistics from Python to avoid O(N) traversal.
+        // Derived complex views carry their own per-view range (_viewStats),
+        // so the phase/real/imag windows aren't scaled by magnitude stats.
+        var statsObj = data._viewStats || data._stats;
+        if (statsObj && typeof statsObj.min === 'number' && typeof statsObj.max === 'number' && isFinite(statsObj.min) && isFinite(statsObj.max)) {
+            var min = statsObj.min;
+            var max = statsObj.max;
+        } else {
+            var min = Infinity, max = -Infinity;
+            for (var y = 0; y < height; y++) {
+                for (var x = 0; x < width; x++) {
+                    var val = data[y][x];
+                    if (typeof val === 'number' && isFinite(val)) {
+                        if (val < min) min = val;
+                        if (val > max) max = val;
+                    }
                 }
             }
-        }
-
-        // If no finite values exist, use 0-1 as default range
-        if (min === Infinity || max === -Infinity) {
-            min = 0; max = 1;
+            if (min === Infinity || max === -Infinity) {
+                min = 0; max = 1;
+            }
         }
 
         var colormap = COLORMAPS[state.currentColormap] || COLORMAPS.grayscale;
@@ -2101,16 +2288,34 @@ function renderImageToCanvas(data) {
                 renderWorkerInstance = createRenderWorker();
             }
             if (renderWorkerInstance) {
-                renderWorkerInstance.postMessage({
-                    data: data,
-                    width: width,
-                    height: height,
-                    keyPoints: keyPoints,
-                    windowLevel: state.windowLevel,
-                    windowWidth: state.windowWidth,
-                    min: min,
-                    max: max
-                });
+                if (data._typedArr) {
+                    // Contiguous typed payload: structured clone of a flat
+                    // Float32Array is a memcpy, vs cloning the whole nested
+                    // array tree. No transfer list — the buffer must stay
+                    // alive in the cache for re-renders (window/level, zoom).
+                    renderWorkerInstance.postMessage({
+                        typed: true,
+                        arr: data._typedArr,
+                        width: width,
+                        height: height,
+                        keyPoints: keyPoints,
+                        windowLevel: state.windowLevel,
+                        windowWidth: state.windowWidth,
+                        min: min,
+                        max: max
+                    });
+                } else {
+                    renderWorkerInstance.postMessage({
+                        data: data,
+                        width: width,
+                        height: height,
+                        keyPoints: keyPoints,
+                        windowLevel: state.windowLevel,
+                        windowWidth: state.windowWidth,
+                        min: min,
+                        max: max
+                    });
+                }
                 return;
             }
         }
@@ -2130,7 +2335,7 @@ function renderColorbar(colormap, min, max) {
     var canvas = document.getElementById('imageCanvas');
     if (!canvas) return;
 
-    var displayHeight = parseInt(canvas.style.height) || canvas.height;
+    var displayHeight = parseInt(canvas.style.height, 10) || canvas.height;
     cbar.height = displayHeight;
     cbar.style.height = displayHeight + 'px';
 
@@ -3240,7 +3445,15 @@ function renderNDArray(name, value) {
             var sliceData = getNDSlice(value, state.currentAxis, state.currentSlice, state.currentViewMode);
             scheduleCanvasRender(sliceData);
         } else if (!hasData && ndim >= 3) {
-            setTimeout(function() { requestSliceFromBackend(state.currentAxis, state.currentSlice); }, 100);
+            // Reuse a cached slice (re-derived for the current view mode for
+            // complex data) before falling back to a backend request.
+            var cachedSlice = getCachedSliceForRender(state.currentAxis, state.currentSlice);
+            if (cachedSlice) {
+                state.currentLoadedSliceData = cachedSlice;
+                scheduleCanvasRender(cachedSlice);
+            } else {
+                setTimeout(function() { requestSliceFromBackend(state.currentAxis, state.currentSlice); }, 100);
+            }
         }
     } else {
         html += '<div class="tensor-controls">';
@@ -3265,7 +3478,7 @@ function renderNDArray(name, value) {
 
         var sliceDataForCheck = value.data
             ? getNDSlice(value, state.currentAxis, state.currentSlice, state.currentViewMode)
-            : state.currentLoadedSliceData;
+            : (getCachedSliceForRender(state.currentAxis, state.currentSlice) || state.currentLoadedSliceData);
         var useVirtual3D = sliceDataForCheck && sliceDataForCheck.length > 200;
         html += (useVirtual3D ? render3DTableVirtual(value) : render3DTable(value));
     }
@@ -3438,7 +3651,7 @@ function initPreviewWidgets() {
         if (value.shape.length >= 3 && state.currentDisplayMode === 'table') {
             var sliceDataForInit = value.data
                 ? getNDSlice(value, state.currentAxis, state.currentSlice, state.currentViewMode)
-                : state.currentLoadedSliceData;
+                : (getCachedSliceForRender(state.currentAxis, state.currentSlice) || state.currentLoadedSliceData);
             if (sliceDataForInit && sliceDataForInit.length > 200) {
                 setTimeout(function() { initVirtualTable3D(); }, 50);
             }
@@ -3453,19 +3666,32 @@ function initPreviewWidgets() {
 }
 
 function setAxis(axis) {
-    state.currentAxis = parseInt(axis);
+    state.currentAxis = parseInt(axis, 10);
     state.currentSlice = 0;
     state.currentLoadedSliceData = null;
     state.dirty = true;
     persistState('axis', axis);
     persistState('slice', '0');
-    sliceCacheClear();
+    // Keep cached slices: cache keys are variable-scoped
+    // (variable:axis:index), so entries from other axes and variables stay
+    // valid and switching back is instant. Only drop the prefetch queue
+    // (its indices belong to the previous axis) and reset direction
+    // tracking — clearing everything here is what made revisited slices
+    // reload from scratch.
+    prefetchQueue = [];
+    lastSliceIndex = -1;
+    lastSliceDirection = 1;
+    if (sliceRequestTimer) {
+        clearTimeout(sliceRequestTimer);
+        sliceRequestTimer = null;
+    }
+    sliceInFlightKey = null;
     store.setMany({ currentAxis: state.currentAxis, currentSlice: 0 });
     store.snapshot();
 
     if (state.fullVariableData && state.currentVariableData) {
         if (!state.fullVariableData.data && state.fullVariableData.shape.length >= 3) {
-            var cached = sliceCacheGet(state.currentAxis, 0);
+            var cached = getCachedSliceForRender(state.currentAxis, 0);
             if (cached) {
                 state.currentLoadedSliceData = cached;
                 scheduleCanvasRender(cached);
@@ -3485,7 +3711,7 @@ function setAxis(axis) {
 }
 
 function updateSlice(value) {
-    state.currentSlice = parseInt(value);
+    state.currentSlice = parseInt(value, 10);
     state.dirty = true;
     persistState('slice', value);
     var sliceValueEl = document.getElementById('sliceValue');
@@ -3493,12 +3719,14 @@ function updateSlice(value) {
 
     if (state.fullVariableData && state.currentVariableData) {
         if (!state.fullVariableData.data && state.fullVariableData.shape.length >= 3) {
-            var cached = sliceCacheGet(state.currentAxis, state.currentSlice);
+            var cached = getCachedSliceForRender(state.currentAxis, state.currentSlice);
             if (cached) {
                 state.currentLoadedSliceData = cached;
                 scheduleCanvasRender(cached);
             } else {
-                requestSliceFromBackend(state.currentAxis, state.currentSlice);
+                // Slider drag: debounce so rapid input ticks collapse into a
+                // single backend request for the final resting position.
+                requestSliceFromBackend(state.currentAxis, state.currentSlice, 60);
             }
             var maxSlice = state.fullVariableData.shape[state.currentAxis] || 0;
             prefetchSlices(state.currentAxis, state.currentSlice, maxSlice);
@@ -3521,8 +3749,38 @@ function setColormap(colormap) {
     store.set('currentColormap', colormap);
     store.snapshot();
     if (state.fullVariableData && state.currentVariableData) {
+        // Colormaps only affect the canvas. Repaint in place instead of
+        // rebuilding the whole preview DOM (which resets scroll position
+        // and blinks). Fall back to a full refresh for table mode.
+        if (state.currentDisplayMode === 'image' && document.getElementById('imageCanvas')) {
+            var data = getImageSliceDataForRender();
+            if (data) {
+                scheduleCanvasRender(data);
+                return;
+            }
+        }
         refreshPreview();
     }
+}
+
+/**
+ * Resolve the 2D data that the image canvas should currently show, from the
+ * inlined preview, the cached backend slice, or the loaded slice — in that
+ * order. Returns null when nothing is available yet.
+ */
+function getImageSliceDataForRender() {
+    var value = state.fullVariableData;
+    if (!value || !value.shape || value.shape.length < 2) { return null; }
+    if (value.data) {
+        if (value.shape.length >= 3) {
+            return getNDSlice(value, state.currentAxis, state.currentSlice, state.currentViewMode);
+        }
+        return get2DSlice(value, state.currentViewMode);
+    }
+    var cached = value.shape.length >= 3
+        ? getCachedSliceForRender(state.currentAxis, state.currentSlice)
+        : null;
+    return cached || state.currentLoadedSliceData;
 }
 
 function updateWindowLevel() {
@@ -3531,14 +3789,16 @@ function updateWindowLevel() {
     var levelValEl = document.getElementById('windowLevelValue');
     var widthValEl = document.getElementById('windowWidthValue');
     if (!levelEl || !widthEl) return;
-    state.windowLevel = parseInt(levelEl.value) / 100;
-    state.windowWidth = parseInt(widthEl.value) / 100;
+    state.windowLevel = parseInt(levelEl.value, 10) / 100;
+    state.windowWidth = parseInt(widthEl.value, 10) / 100;
     if (levelValEl) levelValEl.textContent = Math.round(state.windowLevel * 100) + '%';
     if (widthValEl) widthValEl.textContent = Math.round(state.windowWidth * 100) + '%';
     state.dirty = true;
     if (state.fullVariableData && state.currentVariableData) {
         var sliceData = state.fullVariableData.shape.length >= 3
-            ? getNDSlice(state.fullVariableData, state.currentAxis, state.currentSlice, state.currentViewMode)
+            ? (state.fullVariableData.data
+                ? getNDSlice(state.fullVariableData, state.currentAxis, state.currentSlice, state.currentViewMode)
+                : state.currentLoadedSliceData)
             : get2DSlice(state.fullVariableData, state.currentViewMode);
         scheduleCanvasRender(sliceData);
     }
@@ -3599,14 +3859,45 @@ function handleFileLoaded(message) {
 
 function handleSliceLoaded(message) {
     if (message.success && message.data && message.data._type === 'slice') {
-        var decoded = decodeBase64Slice(message.data);
+        // Drop stale responses from a previously selected variable — the
+        // backend echoes the requested variable name, so mismatches mean
+        // the user already moved on. Without this, a slow response could
+        // render the wrong variable's slice or pollute the cache.
+        var respVar = message.data.variable_name;
+        if (respVar && state.currentActiveVariable && respVar !== state.currentActiveVariable) {
+            isPrefetching = false;
+            return;
+        }
+        var decoded = decodeBase64Slice(message.data, state.currentViewMode);
         var sliceAxis = message.data.axis !== undefined ? message.data.axis : state.currentAxis;
         var sliceIndex = message.data.index !== undefined ? message.data.index : state.currentSlice;
         sliceCachePut(sliceAxis, sliceIndex, decoded);
 
+        // Clear the in-flight marker for this response so a follow-up
+        // request for the same key can be sent instead of being deduped.
+        if (sliceInFlightKey === sliceAxis + ':' + sliceIndex) {
+            sliceInFlightKey = null;
+        }
+
         if (sliceIndex === state.currentSlice && sliceAxis === state.currentAxis) {
             state.currentLoadedSliceData = decoded;
             scheduleCanvasRender(decoded);
+            // Drag settled on this slice — prefetch its neighbors now that
+            // the wanted frame is on screen (prefetchSlices itself defers
+            // while a slice is still missing, so this stays safe during
+            // rapid drags).
+            if (state.fullVariableData && !state.fullVariableData.data
+                && state.fullVariableData.shape.length >= 3) {
+                prefetchSlices(sliceAxis, sliceIndex, state.fullVariableData.shape[sliceAxis] || 0);
+            }
+        } else if (state.currentAxis === sliceAxis
+            && !sliceCacheGet(state.currentAxis, state.currentSlice)
+            && sliceInFlightKey !== state.currentAxis + ':' + state.currentSlice) {
+            // The user kept dragging while this stale response was in flight
+            // and the currently wanted slice is neither cached nor on the
+            // wire — catch up immediately instead of waiting for the next
+            // input event that may never come (slider released mid-drag).
+            requestSliceFromBackend(state.currentAxis, state.currentSlice);
         }
 
         var loadingEl = document.getElementById('sliceLoadingIndicator');
@@ -3686,7 +3977,7 @@ function handleMessage(event) {
     }
 }
 
-function decodeBase64Slice(sliceInfo) {
+function decodeBase64Slice(sliceInfo, viewMode) {
     if (!sliceInfo.encoded_data) return null;
 
     var binaryString = atob(sliceInfo.encoded_data);
@@ -3695,11 +3986,27 @@ function decodeBase64Slice(sliceInfo) {
         bytes[i] = binaryString.charCodeAt(i);
     }
 
-    var float32Array = new Float32Array(bytes.buffer);
     var shape = sliceInfo.shape;
     var rows = shape[0];
     var cols = shape[1];
 
+    if (sliceInfo.complex) {
+        // Python sends interleaved [re, im] float32 pairs. Derive the
+        // requested view (magnitude/phase/real/imag) locally so switching
+        // views never re-fetches the slice from the backend.
+        var raw = new Float32Array(bytes.buffer);
+        var derived = deriveComplexView(raw, rows, cols, viewMode);
+        derived._raw = raw;
+        derived._rows = rows;
+        derived._cols = cols;
+        derived._viewMode = viewMode || 'magnitude';
+        if (sliceInfo.statistics) {
+            derived._stats = sliceInfo.statistics;
+        }
+        return derived;
+    }
+
+    var float32Array = new Float32Array(bytes.buffer);
     var result = [];
     for (var ri = 0; ri < rows; ri++) {
         var row = [];
@@ -3709,10 +4016,98 @@ function decodeBase64Slice(sliceInfo) {
         result.push(row);
     }
 
+    // Attach precomputed statistics so renderImageToCanvas can use them
+    // instead of recomputing min/max over the entire array.
+    if (sliceInfo.statistics) {
+        result._stats = sliceInfo.statistics;
+    }
+    // Contiguous typed view for zero-clone worker rendering (see
+    // renderImageToCanvas). The nested array stays for tooltip/ROI/table.
+    result._typedArr = float32Array;
+    result._rows = rows;
+    result._cols = cols;
+
     return result;
 }
 
-function requestSliceFromBackend(ax, idx) {
+function deriveComplexView(raw, rows, cols, viewMode) {
+    // Build the nested array for the requested complex view mode plus a
+    // contiguous typed copy for the render worker. NaN/Inf keep their
+    // string markers so tooltip/table rendering stays consistent with
+    // the preview-data paths.
+    var result = [];
+    var typed = new Float32Array(rows * cols);
+    var mn = Infinity, mx = -Infinity;
+    for (var ri = 0; ri < rows; ri++) {
+        var row = [];
+        for (var ci = 0; ci < cols; ci++) {
+            var k = (ri * cols + ci) * 2;
+            var r = raw[k];
+            var im = raw[k + 1];
+            var v;
+            if (viewMode === 'phase') {
+                v = Math.atan2(im, r);
+            } else if (viewMode === 'real') {
+                v = r;
+            } else if (viewMode === 'imag') {
+                v = im;
+            } else {
+                v = Math.sqrt(r * r + im * im);
+            }
+            typed[ri * cols + ci] = v;
+            if (typeof v === 'number' && isFinite(v)) {
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            if (typeof v !== 'number') {
+                row.push(v);
+            } else if (isNaN(v)) {
+                row.push('NaN');
+            } else if (!isFinite(v)) {
+                row.push(v > 0 ? 'Inf' : '-Inf');
+            } else {
+                row.push(v);
+            }
+        }
+        result.push(row);
+    }
+    result._typedArr = typed;
+    // Per-view stats override: the backend statistics are computed on the
+    // magnitude, which would give the phase/real/imag views a wrong window
+    // and colorbar range.
+    if (isFinite(mn) && isFinite(mx)) {
+        result._viewStats = { min: mn, max: mx };
+    }
+    return result;
+}
+
+/**
+ * Cache read that is aware of the complex view mode: cached entries keep
+ * the raw interleaved re/im data, so a view-mode switch re-derives the
+ * nested arrays locally instead of re-requesting the slice from Python.
+ */
+function getCachedSliceForRender(axis, index) {
+    var cached = sliceCacheGet(axis, index);
+    if (!cached) return null;
+    if (cached._raw && cached._viewMode !== state.currentViewMode) {
+        var derived = deriveComplexView(cached._raw, cached._rows, cached._cols, state.currentViewMode);
+        derived._raw = cached._raw;
+        derived._rows = cached._rows;
+        derived._cols = cached._cols;
+        derived._viewMode = state.currentViewMode;
+        if (cached._stats) {
+            derived._stats = cached._stats;
+        }
+        sliceCachePut(axis, index, derived);
+        return derived;
+    }
+    return cached;
+}
+
+var sliceRequestTimer = null;
+var sliceInFlightKey = null;
+
+function requestSliceFromBackend(ax, idx, debounceMs) {
     if (!state.currentFilePath || !state.currentActiveVariable) {
         return;
     }
@@ -3725,12 +4120,37 @@ function requestSliceFromBackend(ax, idx) {
         loadingEl.textContent = 'Loading slice...';
     }
 
-    vscode.postMessage({
-        command: 'loadSlice',
-        variableName: state.currentActiveVariable,
-        axis: ax,
-        index: idx
-    });
+    // Coalesce slider-drag bursts: every input tick used to spawn its own
+    // backend request, and the responses raced each other to the canvas.
+    // Latest-wins semantics: only the newest requested (axis,index) is sent.
+    // An identical request already on the wire is never duplicated.
+    if (sliceRequestTimer) {
+        clearTimeout(sliceRequestTimer);
+        sliceRequestTimer = null;
+    }
+    if (sliceInFlightKey === ax + ':' + idx) {
+        return;
+    }
+
+    var fire = function() {
+        sliceRequestTimer = null;
+        if (!state.currentFilePath || !state.currentActiveVariable) { return; }
+        // Skip if the user has already moved on to another slice.
+        if (ax !== state.currentAxis || idx !== state.currentSlice) { return; }
+        sliceInFlightKey = ax + ':' + idx;
+        vscode.postMessage({
+            command: 'loadSlice',
+            variableName: state.currentActiveVariable,
+            axis: ax,
+            index: idx
+        });
+    };
+
+    if (debounceMs) {
+        sliceRequestTimer = setTimeout(fire, debounceMs);
+    } else {
+        fire();
+    }
 }
 
 document.addEventListener('click', function(e) {
@@ -3774,6 +4194,20 @@ document.addEventListener('click', function(e) {
             state.dirty = true;
             persistState('viewMode', state.currentViewMode);
             if (state.fullVariableData && state.currentVariableData) {
+                // Image mode re-derives the view from cached data in place —
+                // no DOM rebuild, no backend round-trip (complex slices keep
+                // their raw re/im pairs in the cache). Table mode still
+                // refreshes since cell contents change layout.
+                if (state.currentDisplayMode === 'image' && document.getElementById('imageCanvas')) {
+                    var data = getImageSliceDataForRender();
+                    if (data) {
+                        document.querySelectorAll('[data-action="setViewMode"]').forEach(function(btn) {
+                            btn.classList.toggle('active', btn.getAttribute('data-mode') === state.currentViewMode);
+                        });
+                        scheduleCanvasRender(data);
+                        break;
+                    }
+                }
                 refreshPreview();
             }
             break;
@@ -3920,7 +4354,10 @@ feedbackLink && feedbackLink.addEventListener('click', function() {
 
 var contactLink = document.getElementById('contactLink');
 contactLink && contactLink.addEventListener('click', function() {
-    vscode.postMessage({ command: 'openExternal', url: 'mailto:mawlan.momin@gmail.com?subject=MatrixSpy%20Feedback' });
+    // Open a pre-filled Gmail compose window. The system mailto handler on
+    // macOS may be routed to a browser (e.g. Chrome), where a bare mailto:
+    // link dead-ends. Gmail compose reliably reaches the inbox every time.
+    vscode.postMessage({ command: 'openExternal', url: 'https://mail.google.com/mail/?view=cm&fs=1&to=mawlan.momin@gmail.com&su=MatrixSpy%20Feedback' });
 });
 
 var savedSidebarCollapsed = readState('sidebarCollapsed', null);

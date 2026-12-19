@@ -298,6 +298,22 @@ export class MatFileEditorProvider implements vscode.CustomEditorProvider<MatEdi
         };
     }
 
+    /**
+     * Post a message to a webview panel that may have been disposed while an
+     * async operation (slice load, file parse) was in flight. Posting to a
+     * disposed webview must never throw or leave unhandled rejections.
+     */
+    private safePostMessage(webviewPanel: vscode.WebviewPanel, message: unknown): void {
+        try {
+            const p = webviewPanel.webview.postMessage(message);
+            if (p && typeof p.then === 'function') {
+                p.then(undefined, () => { /* panel disposed */ });
+            }
+        } catch {
+            // panel already disposed
+        }
+    }
+
     private createMessageHandler(filePath: string, webviewPanel: vscode.WebviewPanel) {
         return async (message: WebviewToExtension) => {
             if (message.command === 'loadSlice') {
@@ -309,7 +325,7 @@ export class MatFileEditorProvider implements vscode.CustomEditorProvider<MatEdi
                         message.index!
                     );
 
-                    webviewPanel.webview.postMessage({
+                    this.safePostMessage(webviewPanel, {
                         command: 'sliceLoaded',
                         variableName: message.variableName,
                         success: sliceResult.success,
@@ -325,7 +341,7 @@ export class MatFileEditorProvider implements vscode.CustomEditorProvider<MatEdi
                         : error instanceof Error
                             ? error.message
                             : String(error);
-                    webviewPanel.webview.postMessage({
+                    this.safePostMessage(webviewPanel, {
                         command: 'sliceLoaded',
                         variableName: message.variableName,
                         success: false,
@@ -336,8 +352,8 @@ export class MatFileEditorProvider implements vscode.CustomEditorProvider<MatEdi
             } else if (message.command === 'openExternal' && message.url) {
                 try {
                     const url = message.url;
-                    if (/^(https?:|mailto:)/i.test(url)) {
-                        vscode.env.openExternal(vscode.Uri.parse(url));
+                    if (/^https?:/i.test(url)) {
+                        await vscode.env.openExternal(vscode.Uri.parse(url));
                     }
                 } catch {
                     // ignore malformed URLs
@@ -388,7 +404,7 @@ export class MatFileEditorProvider implements vscode.CustomEditorProvider<MatEdi
                 });
             }
 
-            webviewPanel.webview.postMessage({
+            this.safePostMessage(webviewPanel, {
                 command: 'fileLoaded',
                 data: result,
                 customColormaps: vscode.workspace.getConfiguration('matrixspy').get<Record<string, number[][]>>('customColormaps', {})
@@ -399,7 +415,7 @@ export class MatFileEditorProvider implements vscode.CustomEditorProvider<MatEdi
                 (error && typeof error === 'object' && 'retryable' in error && (error as any).retryable);
             sendTelemetry('error', { errorCode: errorMsg.substring(0, 100) });
 
-            webviewPanel.webview.postMessage({
+            this.safePostMessage(webviewPanel, {
                 command: 'error',
                 error: errorMsg,
                 retryable: isRetryable && retryCount < MAX_RETRIES

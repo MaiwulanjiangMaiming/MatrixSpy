@@ -2,34 +2,10 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as nls from 'vscode-nls';
 import { getFileDataCache } from '../extension';
-import { MatFileData, MatVariable } from '../types';
+import { MatVariable } from '../types';
+import { getActiveFileData } from '../utils/fileContext';
 
 const localize = nls.loadMessageBundle();
-
-function getActiveMatFilePath(): string | null {
-    const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
-    if (tab?.input instanceof vscode.TabInputCustom) {
-        if (tab.input.viewType === 'matrixspy.matFile') {
-            return tab.input.uri.fsPath;
-        }
-    }
-    return null;
-}
-
-function getActiveFileData(): { filePath: string; data: MatFileData } | null {
-    const filePath = getActiveMatFilePath();
-    if (!filePath) {
-        return null;
-    }
-
-    const cache = getFileDataCache();
-    const data = cache.get(filePath);
-    if (data) {
-        return { filePath, data };
-    }
-
-    return null;
-}
 
 /**
  * Detect MAT file version by reading the file header.
@@ -151,7 +127,7 @@ function generatePythonCode(filePath: string, varName: string, varData: MatVaria
 }
 
 export async function generateCodeCommand() {
-    const activeFile = getActiveFileData();
+    const activeFile = getActiveFileData(getFileDataCache());
     if (!activeFile) {
         vscode.window.showErrorMessage(localize('noActiveFile', 'No active MAT file. Please open a .mat file first.'));
         return;

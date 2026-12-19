@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import * as os from 'os';
 import * as fs from 'fs';
 import { spawn, ChildProcess } from 'child_process';
 import { ParserResult } from '../types';
@@ -8,6 +9,9 @@ import { createError, ERROR_CODES } from '../utils/errorHandler';
 export interface DependencyCheckResult {
     pythonFound: boolean;
     pythonVersion: string | null;
+    /** Interpreter actually selected for use (best candidate). Null when no
+     *  runnable Python was found. */
+    effectivePath: string | null;
     missingPackages: string[];
     allDependenciesMet: boolean;
 }
@@ -24,6 +28,8 @@ interface SendRequestOptions {
     timeoutMs?: number;
     /** Progress callback keyed by requestId so concurrent loads don't crosstalk. */
     progressCallback?: (progress: number, stage: string) => void;
+    /** AbortSignal to cancel the request without waiting for the daemon response. */
+    signal?: AbortSignal;
 }
 
 export class PythonBridge {
@@ -51,6 +57,11 @@ export class PythonBridge {
     /** Last pythonPath used to spawn the daemon. Tracked so we can detect
      *  setting changes and respawn the daemon with a new interpreter. */
     private lastPythonPath: string | null = null;
+    /** Cache of the interpreter chosen by the last dependency check, keyed
+     *  by the configured pythonPath it was resolved for. Avoids re-probing
+     *  candidates on every daemon spawn; invalidated automatically when the
+     *  `matrixspy.pythonPath` setting changes. */
+    private resolvedInterpreter: { configuredPath: string; effectivePath: string | null } | null = null;
 
     constructor(private readonly context: vscode.ExtensionContext) {
         const extensionPath = context.extensionPath;
@@ -82,33 +93,69 @@ export class PythonBridge {
         const result: DependencyCheckResult = {
             pythonFound: false,
             pythonVersion: null,
+            effectivePath: null,
             missingPackages: [...requiredPackages],
             allDependenciesMet: false
         };
 
-        // Try the configured interpreter first, then fall back to common
-        // candidates. On Windows the default `python3` rarely exists, so we
-        // also try `python` and the `py` launcher. This avoids a misleading
-        // "Python not found" error for users who never touched the setting.
-        let effectivePath: string | null = null;
-        let version: string | null = null;
+        // Probe every candidate for a runnable interpreter. Absolute-path
+        // candidates that don't exist on disk are skipped without spawning.
+        // We intentionally probe ALL runnable candidates (instead of stopping
+        // at the first) so we can pick one that actually has the required
+        // packages: the first `python3` on PATH is often a bare system
+        // interpreter (e.g. macOS /usr/bin/python3 when the host app is
+        // launched from the Dock with a minimal PATH).
+        const runnable: { path: string; version: string }[] = [];
         for (const candidate of PythonBridge.pythonCandidates(pythonPath)) {
+            if (candidate.includes('/') && !fs.existsSync(candidate)) {
+                continue;
+            }
             const probe = await PythonBridge.probePythonVersion(candidate, 5000);
-            if (probe.found) {
-                effectivePath = candidate;
-                version = probe.version;
-                break;
+            if (probe.found && probe.version) {
+                runnable.push({ path: candidate, version: probe.version });
+                if (runnable.length >= 4) {
+                    break;
+                }
             }
         }
-        if (!effectivePath || !version) {
+        if (runnable.length === 0) {
             return result;
         }
 
-        result.pythonFound = true;
-        result.pythonVersion = version;
+        // Check required packages for every runnable candidate in parallel.
+        const missingLists = await Promise.all(
+            runnable.map(entry => PythonBridge.checkPackagesFor(entry.path))
+        );
 
+        // Prefer the first candidate (in priority order) with all required
+        // packages; if none is complete, keep the one with the fewest missing
+        // packages so the setup UI reports the most accurate gap.
+        let best = 0;
+        for (let i = 1; i < runnable.length; i++) {
+            if (missingLists[i].length === 0) {
+                best = i;
+                break;
+            }
+            if (missingLists[i].length < missingLists[best].length) {
+                best = i;
+            }
+        }
+
+        result.pythonFound = true;
+        result.pythonVersion = runnable[best].version;
+        result.effectivePath = runnable[best].path;
+        result.missingPackages = missingLists[best];
+        result.allDependenciesMet = missingLists[best].length === 0;
+        return result;
+    }
+
+    /**
+     * Check which required packages are missing on the given interpreter.
+     * Returns the list of missing package names (empty = all present).
+     */
+    private static checkPackagesFor(pythonPath: string): Promise<string[]> {
         return new Promise((resolve) => {
-            const checkProc = spawn(effectivePath!, [
+            const checkProc = spawn(pythonPath, [
                 '-c',
                 `import sys; packages = ['scipy', 'numpy', 'h5py', 'mat73']; missing = [];
 for p in packages:
@@ -123,8 +170,8 @@ print(','.join(missing))`
 
             const checkTimeoutId = setTimeout(() => {
                 checkProc.kill();
-                resolve(result);
-            }, 10000);
+                resolve(['scipy', 'numpy', 'h5py', 'mat73']);
+            }, 15000);
 
             checkProc.stdout?.on('data', (data: Buffer) => {
                 checkStdout += data.toString();
@@ -133,14 +180,12 @@ print(','.join(missing))`
             checkProc.on('close', () => {
                 clearTimeout(checkTimeoutId);
                 const missingStr = checkStdout.trim();
-                result.missingPackages = missingStr ? missingStr.split(',').filter(s => s) : [];
-                result.allDependenciesMet = result.missingPackages.length === 0;
-                resolve(result);
+                resolve(missingStr ? missingStr.split(',').filter(s => s) : []);
             });
 
             checkProc.on('error', () => {
                 clearTimeout(checkTimeoutId);
-                resolve(result);
+                resolve(['scipy', 'numpy', 'h5py', 'mat73']);
             });
         });
     }
@@ -149,12 +194,24 @@ print(','.join(missing))`
      * Build a de-duplicated list of Python interpreter candidates to try.
      * The configured path is always first; platform-appropriate fallbacks
      * follow so that Windows users with the default `python3` setting still
-     * get discovered via `python` or `py`.
+     * get discovered via `python` or `py`. On macOS/Linux we additionally
+     * probe well-known absolute interpreter locations: when the host app is
+     * launched from the GUI the inherited PATH is minimal and bare names
+     * resolve to a bare system interpreter, while the user's actual
+     * package-complete install (homebrew, conda) lives elsewhere.
      */
     private static pythonCandidates(configuredPath: string): string[] {
         const isWin = process.platform === 'win32';
         const fallback = isWin ? ['python', 'py', 'python3'] : ['python3', 'python'];
-        return Array.from(new Set([configuredPath, ...fallback]));
+        const extra = isWin ? [] : [
+            '/opt/homebrew/bin/python3',
+            '/usr/local/bin/python3',
+            '/opt/anaconda3/bin/python',
+            '/opt/miniconda3/bin/python',
+            path.join(os.homedir(), 'anaconda3', 'bin', 'python'),
+            path.join(os.homedir(), 'miniconda3', 'bin', 'python')
+        ];
+        return Array.from(new Set([configuredPath, ...fallback, ...extra]));
     }
 
     /**
@@ -196,13 +253,20 @@ print(','.join(missing))`
     }
 
     private async ensureDaemon(): Promise<void> {
-        // If the user changed matrixspy.pythonPath since the daemon was
-        // spawned, tear down the old daemon so the next request starts a
-        // fresh one with the new interpreter. Without this, the daemon would
-        // keep using the old Python even after the user updated the setting.
-        const currentPath = this.pythonPath;
+        // Resolve the best available interpreter for the configured
+        // matrixspy.pythonPath. The bare-name default ("python3") often
+        // resolves to an interpreter without the required packages, so the
+        // daemon must be spawned with the package-aware candidate chosen by
+        // checkDependencies instead.
+        const interpreter = await this.resolveInterpreter();
+
+        // If the resolved interpreter changed since the daemon was spawned
+        // (setting change or packages installed elsewhere), tear down the old
+        // daemon so the next request starts a fresh one with the new
+        // interpreter. Without this, the daemon would keep using the old
+        // Python even after the user updated the setting.
         if (this.daemonProcess && this.daemonProcess.exitCode === null
-            && this.lastPythonPath !== null && this.lastPythonPath !== currentPath) {
+            && this.lastPythonPath !== null && this.lastPythonPath !== interpreter) {
             this.stopHeartbeat();
             this.killProcess(this.daemonProcess);
             this.daemonProcess = null;
@@ -221,14 +285,34 @@ print(','.join(missing))`
         if (this.startPromise) {
             return this.startPromise;
         }
-        this.startPromise = this.startDaemon().finally(() => {
+        this.startPromise = this.startDaemon(interpreter).finally(() => {
             this.startPromise = null;
         });
         return this.startPromise;
     }
 
-    private startDaemon(): Promise<void> {
-        const pythonPath = this.pythonPath;
+    /**
+     * Resolve which interpreter should actually be used to spawn the daemon.
+     *
+     * Delegates to checkDependencies, which probes every candidate and picks
+     * one that has all required packages (see its doc). The result is cached
+     * per configured pythonPath so the probe cost is paid once per setting
+     * value, not on every request.
+     */
+    private async resolveInterpreter(): Promise<string> {
+        const configured = this.pythonPath;
+        if (this.resolvedInterpreter
+            && this.resolvedInterpreter.configuredPath === configured
+            && this.resolvedInterpreter.effectivePath) {
+            return this.resolvedInterpreter.effectivePath;
+        }
+        const depResult = await PythonBridge.checkDependencies(configured);
+        const effectivePath = depResult.effectivePath || configured;
+        this.resolvedInterpreter = { configuredPath: configured, effectivePath };
+        return effectivePath;
+    }
+
+    private startDaemon(pythonPath: string): Promise<void> {
         return new Promise((resolve, reject) => {
             this.daemonProcess = spawn(pythonPath, [this.scriptPath, '--daemon'], {
                 stdio: ['pipe', 'pipe', 'pipe']
@@ -274,7 +358,14 @@ print(','.join(missing))`
                 this.daemonReadyReceived = false;
                 this.rejectAllPending(`Daemon process exited with code ${code}`);
                 if (!started) {
-                    reject(new Error(`Daemon process exited with code ${code}`));
+                    // Surface the interpreter's stderr (e.g.
+                    // "ModuleNotFoundError: No module named 'h5py'") so users
+                    // see WHY the daemon died, not just the exit code.
+                    const stderrTail = stderrBuffer.trim().slice(-800);
+                    reject(new Error(
+                        `Daemon process exited with code ${code}`
+                        + (stderrTail ? `. Stderr: ${stderrTail}` : '')
+                    ));
                 } else if (!this.disposed && !this.restarting) {
                     this.handleCrashRecovery();
                 }
@@ -370,7 +461,8 @@ print(','.join(missing))`
         this.restarting = true;
 
         try {
-            await this.startDaemon();
+            const interpreter = await this.resolveInterpreter();
+            await this.startDaemon(interpreter);
 
             if (this.currentFilePath) {
                 try {
@@ -465,6 +557,24 @@ print(','.join(missing))`
                 reject(createError('Daemon request timeout', ERROR_CODES.TIMEOUT, null, true));
             }, timeoutMs);
 
+            // Support AbortSignal for client-side cancellation.
+            // The daemon still processes the request, but the response
+            // is discarded and the promise is rejected immediately.
+            const onAbort = () => {
+                this.pendingRequests.delete(requestId);
+                this.progressCallbacks.delete(requestId);
+                clearTimeout(timer);
+                reject(createError('Request cancelled', ERROR_CODES.TIMEOUT, null, false));
+            };
+            if (options?.signal) {
+                if (options.signal.aborted) {
+                    clearTimeout(timer);
+                    onAbort();
+                    return;
+                }
+                options.signal.addEventListener('abort', onAbort, { once: true });
+            }
+
             this.pendingRequests.set(requestId, { resolve, reject, timer });
 
             try {
@@ -474,6 +584,9 @@ print(','.join(missing))`
                 this.pendingRequests.delete(requestId);
                 this.progressCallbacks.delete(requestId);
                 clearTimeout(timer);
+                if (options?.signal) {
+                    options.signal.removeEventListener('abort', onAbort);
+                }
                 reject(createError(
                     `Failed to write to daemon stdin: ${err instanceof Error ? err.message : String(err)}`,
                     ERROR_CODES.UNKNOWN,

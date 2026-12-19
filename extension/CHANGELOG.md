@@ -8,6 +8,13 @@ All notable changes to MatrixSpy will be documented in this file.
 - **New features**: y + 1, z = 0 (e.g., 1.2.1 → 1.3.0)
 - **Major updates**: x + 1, y = z = 0 (e.g., 1.x.x → 2.0.0)
 
+## [1.5.15] - 2026-08-26
+
+### Changed
+
+- **Contact Me opens Gmail compose** — Previously the button sent a `mailto:` link, which dead-ends on systems whose `mailto` scheme is routed to a browser (e.g. macOS handing `mailto` to Chrome, opening Google instead of an email compose window). The button now opens a pre-filled Gmail compose page (`mail.google.com/mail/?view=cm&fs=1&to=mawlan.momin@gmail.com&su=MatrixSpy Feedback`), which reliably reaches the inbox on every platform.
+- **Contact Me label** — The support button now reads "Contact Me (中/EN)".
+
 ## [1.5.14] - 2026-07-09
 
 ### Fixed

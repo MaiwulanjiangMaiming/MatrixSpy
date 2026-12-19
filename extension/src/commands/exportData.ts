@@ -3,33 +3,9 @@ import * as zlib from 'zlib';
 import * as nls from 'vscode-nls';
 import { getFileDataCache, getPythonBridge, sendTelemetry } from '../extension';
 import { MatFileData, MatVariable } from '../types';
+import { getActiveFileData } from '../utils/fileContext';
 
 const localize = nls.loadMessageBundle();
-
-function getActiveMatFilePath(): string | null {
-    const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
-    if (tab?.input instanceof vscode.TabInputCustom) {
-        if (tab.input.viewType === 'matrixspy.matFile') {
-            return tab.input.uri.fsPath;
-        }
-    }
-    return null;
-}
-
-function getActiveFileData(): { filePath: string; data: MatFileData } | null {
-    const filePath = getActiveMatFilePath();
-    if (!filePath) {
-        return null;
-    }
-
-    const cache = getFileDataCache();
-    const data = cache.get(filePath);
-    if (data) {
-        return { filePath, data };
-    }
-
-    return null;
-}
 
 type ExportFormat = 'csv' | 'json' | 'npy' | 'png' | 'hdf5' | 'xlsx';
 
@@ -55,7 +31,7 @@ let lastExportFormat: ExportFormat | undefined;
  * for keybindings and programmatic callers; they all delegate here.
  */
 export async function exportCommand(presetFormat?: ExportFormat): Promise<void> {
-    const activeFile = getActiveFileData();
+    const activeFile = getActiveFileData(getFileDataCache());
     if (!activeFile) {
         vscode.window.showErrorMessage(localize('noActiveFile', 'No active MAT file. Please open a .mat file first.'));
         return;

@@ -691,6 +691,15 @@ export function updateStatusBar(fileName: string | null, varCount: number, activ
 export function cacheFileData(filePath: string, data?: MatFileData): MatFileData | undefined {
     if (data !== undefined) {
         fileDataCache.set(filePath, data);
+        // Every entry holds a fully parsed file (potentially hundreds of MB).
+        // Bound the cache so hopping across many files cannot grow memory
+        // without limit. Map iterates in insertion order, so evict the
+        // oldest entries — never the one just set.
+        while (fileDataCache.size > 8) {
+            const oldest = fileDataCache.keys().next().value;
+            if (oldest === undefined || oldest === filePath) { break; }
+            fileDataCache.delete(oldest);
+        }
     }
     return fileDataCache.get(filePath);
 }

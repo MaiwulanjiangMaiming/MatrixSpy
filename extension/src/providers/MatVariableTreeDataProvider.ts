@@ -161,7 +161,6 @@ export class MatVariableTreeDataProvider implements vscode.TreeDataProvider<MatT
         if (value && value._type === 'sparse') {
             const shape = Array.isArray(value.shape) ? value.shape.join('×') : '?';
             const nnz = value.nnz || 0;
-            const size = value.size || 0;
             const sparsity = typeof value.sparsity === 'number' ? (value.sparsity * 100).toFixed(2) : '?';
             const fmt = value.format || 'sparse';
             md.appendMarkdown(`**${name}** — \`${shape}\` sparse matrix (\`${fmt}\`)\n\n`);

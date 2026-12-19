@@ -3,13 +3,21 @@ export interface MatVariable {
     shape?: number[];
     dtype?: string;
     size?: number;
-    data?: any;
+    data?: unknown;
     complex?: boolean;
     statistics?: MatStatistics | null;
     error?: string;
     real?: number | null;
     imag?: number | null;
-    [key: string]: any;
+    nnz?: number;
+    sparsity?: number;
+    format?: string;
+    name?: string;
+    memory_mb?: number;
+    percentiles?: MatStatistics['percentiles'];
+    nan_count?: number;
+    inf_count?: number;
+    [key: string]: unknown;
 }
 
 export interface MatStatistics {
@@ -33,7 +41,7 @@ export interface MatStatistics {
 }
 
 export interface MatFileData {
-    [key: string]: MatVariable | number | string | any;
+    [key: string]: MatVariable;
 }
 
 export interface ParserResult {
