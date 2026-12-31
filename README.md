@@ -1,8 +1,19 @@
-# MatrixSpy
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/MaiwulanjiangMaiming/MatrixSpy/main/extension/resources/Plugin.png" alt="MatrixSpy Logo" width="104" />
+  <br />
+  MatrixSpy
+</h1>
+
+<p align="center">
+  <a href="https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.matrixspy"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC" alt="VS Code Marketplace" height="20" /></a>
+  <a href="https://open-vsx.org/extension/maiwulanjiangmaiming/matrixspy"><img src="https://img.shields.io/open-vsx/v/maiwulanjiangmaiming/matrixspy?label=Open%20VSX&amp;color=5B4397" alt="Open VSX version" height="20" /></a>
+  <a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy"><img src="https://img.shields.io/badge/GitHub-MatrixSpy-181717?logo=github" alt="GitHub repository" height="20" /></a>
+  <a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-278451" alt="MIT license" height="20" /></a>
+</p>
+
+<p align="center"><a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/extension/README.md">中文指南</a></p>
 
 **Open MATLAB `.mat` files in VS Code without MATLAB.** Explore nested variables, step through a multidimensional array and compare two runs down to the element that changed.
-
-[VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.matrixspy) · [Open VSX](https://open-vsx.org/extension/maiwulanjiangmaiming/matrixspy) · [中文指南](extension/README.md) · [GitHub](https://github.com/MaiwulanjiangMaiming/MatrixSpy)
 
 ![MatrixSpy displaying the magnitude of a complex wave field with the Viridis colormap and a list of MAT variables](docs/images/matrixspy-viewer.png)
 

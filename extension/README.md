@@ -1,8 +1,19 @@
-# MatrixSpy
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/MaiwulanjiangMaiming/MatrixSpy/main/extension/resources/Plugin.png" alt="MatrixSpy Logo" width="104" />
+  <br />
+  MatrixSpy
+</h1>
+
+<p align="center">
+  <a href="https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.matrixspy"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC" alt="VS Code Marketplace" height="20" /></a>
+  <a href="https://open-vsx.org/extension/maiwulanjiangmaiming/matrixspy"><img src="https://img.shields.io/open-vsx/v/maiwulanjiangmaiming/matrixspy?label=Open%20VSX&amp;color=5B4397" alt="Open VSX version" height="20" /></a>
+  <a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy"><img src="https://img.shields.io/badge/GitHub-MatrixSpy-181717?logo=github" alt="GitHub repository" height="20" /></a>
+  <a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-278451" alt="MIT license" height="20" /></a>
+</p>
+
+<p align="center"><a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/README.md">English</a></p>
 
 **在 VS Code 里直接打开 MATLAB `.mat` 文件，无需安装 MATLAB。** 展开结构体查看变量，逐帧浏览多维数组，或者对比两次实验，直接定位变化最大的元素。
-
-[VS Code 扩展商店](https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.matrixspy) · [Open VSX](https://open-vsx.org/extension/maiwulanjiangmaiming/matrixspy) · [English](https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/README.md) · [GitHub](https://github.com/MaiwulanjiangMaiming/MatrixSpy)
 
 ![MatrixSpy 变量列表和复数波场的幅值图，使用 Viridis 色图](https://raw.githubusercontent.com/MaiwulanjiangMaiming/MatrixSpy/main/docs/images/matrixspy-viewer.png)
 
