@@ -8,6 +8,11 @@ All notable changes to MatrixSpy will be documented in this file.
 - **New features**: y + 1, z = 0 (e.g., 1.2.1 → 1.3.0)
 - **Major updates**: x + 1, y = z = 0 (e.g., 1.x.x → 2.0.0)
 
+## [Unreleased]
+
+- Apply MIT + NO CLAUDE (MITNC-1.0) to original project material. Earlier releases and third-party components keep their existing licenses.
+- Restore the logo and store badges in both README languages.
+
 ## [2.0.0] - 2026-12-18
 
 - Rescale extreme finite values when computing standard deviation in the viewer, selected regions and Python statistics.

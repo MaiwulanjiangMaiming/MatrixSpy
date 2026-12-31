@@ -8,7 +8,7 @@
   <a href="https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.matrixspy"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC" alt="VS Code Marketplace" height="20" /></a>
   <a href="https://open-vsx.org/extension/maiwulanjiangmaiming/matrixspy"><img src="https://img.shields.io/open-vsx/v/maiwulanjiangmaiming/matrixspy?label=Open%20VSX&amp;color=5B4397" alt="Open VSX version" height="20" /></a>
   <a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy"><img src="https://img.shields.io/badge/GitHub-MatrixSpy-181717?logo=github" alt="GitHub repository" height="20" /></a>
-  <a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-278451" alt="MIT license" height="20" /></a>
+  <a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" height="20" /></a>
 </p>
 
 <p align="center"><a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/README.md">English</a></p>
@@ -59,6 +59,10 @@
 | [NiftiSpy](https://github.com/MaiwulanjiangMaiming/NiftiSpy) | 用三个联动切面查看导出的实数 3D 或 4D `.npy` 数组，也能与 NIfTI 影像对照。 | [VS Code](https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.niftispy) · [Open VSX](https://open-vsx.org/extension/maiwulanjiangmaiming/niftispy) |
 | [Project Manager X Pro](https://github.com/MaiwulanjiangMaiming/Project-Manager-X) | 切换实验工作区，把下次要做的事记在项目快照里。 | [VS Code](https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.project-manager-x) · [Open VSX](https://open-vsx.org/extension/maiwulanjiangmaiming/project-manager-x) |
 
----
+## 许可
 
-[MIT 许可](https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/LICENSE) · Maiwulanjiang Maiming
+本项目的原创内容采用 [MIT + NO CLAUDE（MITNC-1.0）](https://github.com/the-shop/mitnc/blob/v1.0/LICENSE)。本许可不向 Anthropic、其关联公司及第 2 条所列的其他排除方授予权利。独立用户仍可为自己的用途选择工具。
+
+[此前已授权的版本](https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/edfed57bc9eedab52c049c9753b1b8b885d573e7/LICENSE)继续适用原许可，第三方组件保留各自的许可。
+
+[许可全文](https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/LICENSE) · Maiwulanjiang Maiming

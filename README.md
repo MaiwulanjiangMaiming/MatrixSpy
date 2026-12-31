@@ -8,7 +8,7 @@
   <a href="https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.matrixspy"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC" alt="VS Code Marketplace" height="20" /></a>
   <a href="https://open-vsx.org/extension/maiwulanjiangmaiming/matrixspy"><img src="https://img.shields.io/open-vsx/v/maiwulanjiangmaiming/matrixspy?label=Open%20VSX&amp;color=5B4397" alt="Open VSX version" height="20" /></a>
   <a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy"><img src="https://img.shields.io/badge/GitHub-MatrixSpy-181717?logo=github" alt="GitHub repository" height="20" /></a>
-  <a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-278451" alt="MIT license" height="20" /></a>
+  <a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" height="20" /></a>
 </p>
 
 <p align="center"><a href="https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/main/extension/README.md">中文指南</a></p>
@@ -59,6 +59,10 @@ The two wave fields look nearly identical. The difference map on the right revea
 | [NiftiSpy](https://github.com/MaiwulanjiangMaiming/NiftiSpy) | Open a real-valued 3D or 4D `.npy` export in three linked views and compare it with a NIfTI scan. | [VS Code](https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.niftispy) · [Open VSX](https://open-vsx.org/extension/maiwulanjiangmaiming/niftispy) |
 | [Project Manager X Pro](https://github.com/MaiwulanjiangMaiming/Project-Manager-X) | Switch between experiments and save the next step with each workspace. | [VS Code](https://marketplace.visualstudio.com/items?itemName=MaiwulanjiangMaiming.project-manager-x) · [Open VSX](https://open-vsx.org/extension/maiwulanjiangmaiming/project-manager-x) |
 
----
+## License
 
-[MIT license](LICENSE) · Maiwulanjiang Maiming
+Original work in this project is available under [MIT + NO CLAUDE (MITNC-1.0)](https://github.com/the-shop/mitnc/blob/v1.0/LICENSE). This license grants no rights to Anthropic, its affiliates or other excluded parties defined in Section 2. Independent users may choose their own tools for their own purposes.
+
+[Earlier releases](https://github.com/MaiwulanjiangMaiming/MatrixSpy/blob/edfed57bc9eedab52c049c9753b1b8b885d573e7/LICENSE) retain their original terms. Third-party components keep their own licenses.
+
+[Full license](LICENSE) · Maiwulanjiang Maiming
